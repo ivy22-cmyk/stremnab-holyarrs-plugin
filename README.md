@@ -4,9 +4,11 @@
 
 A lightweight, standard-library-only Go plugin for **HolyArrs (v1.3.6+)** that bridges HolyArrs to your self-hosted **Stremnab** server and handles both user-supplied **direct HTTP/HTTPS streams** (`.mkv`, `.mp4`, `/resolve/...` links) and **BitTorrent streams** (`magnet:` / `infoHash`).
 
+> **Important Dependency:** This plugin is a thin HolyArrs client/bridge and **requires the companion Stremnab Rust server package to be running separately on a server** (e.g., via Docker on the same host/network such as `http://stremnab:8787`, or another reachable machine). Without a running Stremnab Rust backend instance configured in `stremnab_url`, searches and stream resolution will not work.
+
 ## How the Bridge Works
 
-Because HolyArrs's sandbox blocks unlisted outbound internet domains by default, running your own self-hosted **Stremnab** server (`http://stremnab:8787`) lets Stremnab query any Stremio addon in its Web UI unrestricted while this plugin integrates both search and HTTP/Debrid downloading natively inside HolyArrs:
+Because HolyArrs's sandbox blocks unlisted outbound internet domains by default, running your own self-hosted **Stremnab** Rust server (`http://stremnab:8787`) on a separate container or host lets Stremnab query your user-configured addons unrestricted while this plugin integrates search and HTTP downloading natively inside HolyArrs:
 
 1. **Torznab Bridge (`stremio.go` via `sources.releases`):**
    - HolyArrs sends movie (`t=movie`), episode (`t=tvsearch`), or text (`t=search`) queries to `plugin://stremnab/api`.
@@ -29,7 +31,7 @@ Because HolyArrs's sandbox blocks unlisted outbound internet domains by default,
 ```text
 LICENSE
 README.md
-holyarrs-plugin.json   # Plugin manifest (stremio-http, CDN hosts, folders, actions, settings)
+holyarrs-plugin.json   # Plugin manifest (stremio-http, actions, settings)
 icon.svg               # Plugin logo
 go.mod                 # Go module (standard library only)
 main.go                # Settings loader, HolyArrs Bearer IPC loops, signal handling
