@@ -1,0 +1,720 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxBridgeResponseBytes = 16 << 20 // 16 MiB cap for Torznab XML from Stremnab
+	maxCachedStreams       = 2000     // bounded stream lookup cache for /get
+	bridgeRequestTimeout   = 30 * time.Second
+)
+
+var (
+	hexHashRe    = regexp.MustCompile(`(?i)^[0-9a-f]{40}$`)
+	base32HashRe = regexp.MustCompile(`(?i)^[a-z2-7]{32}$`)
+)
+
+// BridgeConfig holds settings for connecting to a self-hosted Stremnab server.
+type BridgeConfig struct {
+	StremnabURL    string
+	StremnabAPIKey string
+	EnableHTTP     bool
+	EnableTorrents bool
+	DataDir        string
+}
+
+// StreamPayload is the descriptor served at plugin://stremnab/get?id=... and passed
+// via AddJob.File to the downloader hook.
+type StreamPayload struct {
+	ID        string            `json:"id"`
+	URL       string            `json:"url"`
+	Filename  string            `json:"filename,omitempty"`
+	Title     string            `json:"title"`
+	Size      int64             `json:"size,omitempty"`
+	MediaType string            `json:"media_type,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	IMDbID    string            `json:"imdb_id,omitempty"`
+	CreatedAt int64             `json:"created_at"`
+}
+
+// ResolvedStream is a normalized Torznab item produced by the bridge.
+type ResolvedStream struct {
+	ID       string
+	Kind     string // "http" or "torrent"
+	Title    string
+	Filename string
+	Size     int64
+	URL      string
+	InfoHash string
+	Magnet   string
+	Seeders  *int
+	IMDbID   string
+}
+
+// StremnabBridge queries a self-hosted Stremnab Torznab server and implements
+// HolyArrs's releases provider hook.
+type StremnabBridge struct {
+	cfg        BridgeConfig
+	httpClient *http.Client
+
+	mu      sync.Mutex
+	cache   map[string]StreamPayload
+	order   []string
+	storeFP string
+}
+
+// NewStremnabBridge constructs a StremnabBridge and reloads persisted stream
+// descriptors from HOLYARRS_PLUGIN_DATA.
+func NewStremnabBridge(cfg BridgeConfig, client *http.Client) *StremnabBridge {
+	if client == nil {
+		client = &http.Client{Timeout: bridgeRequestTimeout}
+	}
+	b := &StremnabBridge{
+		cfg:        cfg,
+		httpClient: client,
+		cache:      make(map[string]StreamPayload),
+	}
+	if cfg.DataDir != "" {
+		b.storeFP = filepath.Join(cfg.DataDir, "streams.json")
+		b.loadCache()
+	}
+	return b
+}
+
+// NormalizeServerURL cleans a self-hosted Stremnab server base URL.
+func NormalizeServerURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	u.Scheme = scheme
+	u.Fragment = ""
+	u.RawQuery = ""
+	u.Path = strings.TrimRight(u.Path, "/")
+	if strings.HasSuffix(strings.ToLower(u.Path), "/api") {
+		u.Path = u.Path[:len(u.Path)-len("/api")]
+	}
+	return strings.TrimRight(u.String(), "/")
+}
+
+// HandleFeedCall processes a HolyArrs releases hook request (plugin://stremnab).
+func (b *StremnabBridge) HandleFeedCall(ctx context.Context, call FeedCall) FeedAnswer {
+	switch call.Path {
+	case "/api", "/api/":
+		return b.handleTorznabAPI(ctx, call.Query)
+	case "/get":
+		return b.handleGetStream(call.Query)
+	default:
+		return FeedAnswer{
+			Status: http.StatusNotFound,
+			Type:   "text/plain",
+			Body:   []byte("not found"),
+		}
+	}
+}
+
+func (b *StremnabBridge) handleTorznabAPI(ctx context.Context, rawQuery string) FeedAnswer {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return torznabError(http.StatusBadRequest, 200, "invalid query parameters")
+	}
+	action := strings.ToLower(strings.TrimSpace(q.Get("t")))
+	if action == "caps" {
+		body, err := marshalCapsXML()
+		if err != nil {
+			return torznabError(http.StatusInternalServerError, 900, "failed to encode caps")
+		}
+		return FeedAnswer{Status: http.StatusOK, Type: "application/xml; charset=utf-8", Body: body}
+	}
+
+	if b.cfg.StremnabURL == "" {
+		body, err := marshalTorznabRSS(nil)
+		if err != nil {
+			return torznabError(http.StatusInternalServerError, 900, "failed to encode rss")
+		}
+		return FeedAnswer{Status: http.StatusOK, Type: "application/rss+xml; charset=utf-8", Body: body}
+	}
+
+	var items []ResolvedStream
+	switch action {
+	case "movie":
+		if imdbDigits := normalizeIMDbDigits(q.Get("imdbid")); imdbDigits != "" {
+			items, err = b.queryBridge(ctx, "movie", imdbDigits, "", "", q.Get("q"))
+		} else if strings.TrimSpace(q.Get("q")) != "" {
+			items, err = b.queryBridge(ctx, "movie", "", "", "", q.Get("q"))
+		}
+	case "tvsearch":
+		imdbDigits := normalizeIMDbDigits(q.Get("imdbid"))
+		season := strings.TrimSpace(q.Get("season"))
+		ep := strings.TrimSpace(q.Get("ep"))
+		if (imdbDigits != "" && season != "" && ep != "" && !strings.Contains(ep, "/")) || strings.TrimSpace(q.Get("q")) != "" {
+			items, err = b.queryBridge(ctx, "tvsearch", imdbDigits, season, ep, q.Get("q"))
+		}
+	case "search", "":
+		if strings.TrimSpace(q.Get("q")) != "" {
+			items, err = b.queryBridge(ctx, "search", "", "", "", q.Get("q"))
+		}
+		// Empty t=search (HolyArrs feed/connectivity check) returns a valid empty RSS channel.
+	default:
+		return torznabError(http.StatusBadRequest, 202, "unsupported search function")
+	}
+
+	if err != nil {
+		return torznabError(http.StatusBadGateway, 900, "stremnab server query failed: "+err.Error())
+	}
+
+	body, err := marshalTorznabRSS(items)
+	if err != nil {
+		return torznabError(http.StatusInternalServerError, 900, "failed to encode rss")
+	}
+	return FeedAnswer{Status: http.StatusOK, Type: "application/rss+xml; charset=utf-8", Body: body}
+}
+
+func (b *StremnabBridge) handleGetStream(rawQuery string) FeedAnswer {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return FeedAnswer{Status: http.StatusBadRequest, Type: "text/plain", Body: []byte("bad query")}
+	}
+	id := strings.TrimSpace(q.Get("id"))
+	if id == "" {
+		return FeedAnswer{Status: http.StatusBadRequest, Type: "text/plain", Body: []byte("missing id")}
+	}
+	payload, ok := b.getCached(id)
+	if !ok {
+		return FeedAnswer{Status: http.StatusNotFound, Type: "text/plain", Body: []byte("stream not found or expired")}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return FeedAnswer{Status: http.StatusInternalServerError, Type: "text/plain", Body: []byte("marshal error")}
+	}
+	return FeedAnswer{Status: http.StatusOK, Type: "application/json", Body: raw}
+}
+
+type torznabRSSInDoc struct {
+	Items []struct {
+		Title     string `xml:"title"`
+		GUID      string `xml:"guid"`
+		Link      string `xml:"link"`
+		Size      int64  `xml:"size"`
+		Enclosure struct {
+			URL    string `xml:"url,attr"`
+			Length int64  `xml:"length,attr"`
+			Type   string `xml:"type,attr"`
+		} `xml:"enclosure"`
+		Attrs []struct {
+			Name  string `xml:"name,attr"`
+			Value string `xml:"value,attr"`
+		} `xml:"attr"`
+	} `xml:"channel>item"`
+}
+
+func (b *StremnabBridge) queryBridge(ctx context.Context, action, imdbDigits, season, ep, queryText string) ([]ResolvedStream, error) {
+	v := url.Values{}
+	v.Set("t", action)
+	if imdbDigits != "" {
+		v.Set("imdbid", imdbDigits)
+	}
+	if season != "" {
+		v.Set("season", season)
+	}
+	if ep != "" {
+		v.Set("ep", ep)
+	}
+	if q := strings.TrimSpace(queryText); q != "" {
+		v.Set("q", q)
+	}
+	if b.cfg.StremnabAPIKey != "" {
+		v.Set("apikey", b.cfg.StremnabAPIKey)
+	}
+
+	mediaType := "movie"
+	if action == "tvsearch" {
+		mediaType = "series"
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, bridgeRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, b.cfg.StremnabURL+"/api?"+v.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
+	if b.cfg.StremnabAPIKey != "" {
+		req.Header.Set("X-API-Key", b.cfg.StremnabAPIKey)
+	}
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		log.Printf("bridge: request to %s failed: %v", b.cfg.StremnabURL, err)
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		log.Printf("bridge: %s returned HTTP %d", b.cfg.StremnabURL, resp.StatusCode)
+		return nil, errors.New("upstream HTTP " + strconv.Itoa(resp.StatusCode))
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBridgeResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBridgeResponseBytes {
+		return nil, errors.New("bridge response exceeded 16 MiB limit")
+	}
+
+	var doc torznabRSSInDoc
+	if err := xml.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+
+	var out []ResolvedStream
+	seen := make(map[string]bool)
+	for _, it := range doc.Items {
+		title := sanitizeTitleLine(it.Title)
+		if title == "" {
+			continue
+		}
+		link := strings.TrimSpace(it.Enclosure.URL)
+		if link == "" {
+			link = strings.TrimSpace(it.Link)
+		}
+		if link == "" {
+			continue
+		}
+		size := it.Enclosure.Length
+		if size == 0 {
+			size = it.Size
+		}
+
+		var infoHash, magnetURL, itemIMDb string
+		var seeders *int
+		for _, a := range it.Attrs {
+			switch strings.ToLower(a.Name) {
+			case "size":
+				if size == 0 {
+					size, _ = strconv.ParseInt(strings.TrimSpace(a.Value), 10, 64)
+				}
+			case "infohash":
+				if norm, ok := normalizeInfoHash(a.Value); ok {
+					infoHash = norm
+				}
+			case "magneturl":
+				magnetURL = strings.TrimSpace(a.Value)
+			case "seeders":
+				if n, err := strconv.Atoi(strings.TrimSpace(a.Value)); err == nil && n >= 0 {
+					seeders = &n
+				}
+			case "imdb", "imdbid":
+				itemIMDb = normalizeIMDbDigits(a.Value)
+			}
+		}
+		if itemIMDb == "" {
+			itemIMDb = imdbDigits
+		}
+
+		lowerLink := strings.ToLower(link)
+		isHTTP := strings.HasPrefix(lowerLink, "http://") || strings.HasPrefix(lowerLink, "https://")
+		isTorrentFile := isHTTP && isTorrentURL(link)
+		isTorrent := strings.HasPrefix(lowerLink, "magnet:") ||
+			isTorrentFile ||
+			(!isHTTP && (strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent") || magnetURL != "" || infoHash != ""))
+
+		if isTorrent {
+			if !b.cfg.EnableTorrents {
+				continue
+			}
+			magnet := link
+			if !strings.HasPrefix(strings.ToLower(magnet), "magnet:") {
+				if strings.HasPrefix(strings.ToLower(magnetURL), "magnet:") {
+					magnet = magnetURL
+				} else if infoHash != "" {
+					magnet = buildMagnetURI(infoHash, title)
+				} else {
+					continue
+				}
+			}
+			if infoHash == "" {
+				infoHash = extractHashFromMagnet(magnet)
+			}
+			key := "torrent:" + strings.ToLower(infoHash)
+			if infoHash == "" {
+				key = "torrent:" + shortHash(magnet)
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			id := infoHash
+			if id == "" {
+				id = shortHash(magnet)
+			}
+			out = append(out, ResolvedStream{
+				ID:       id,
+				Kind:     "torrent",
+				Title:    title,
+				Size:     size,
+				InfoHash: infoHash,
+				Magnet:   magnet,
+				Seeders:  seeders,
+				IMDbID:   itemIMDb,
+			})
+			continue
+		}
+
+		if strings.HasPrefix(lowerLink, "http://") || strings.HasPrefix(lowerLink, "https://") {
+			if !b.cfg.EnableHTTP {
+				continue
+			}
+			id := shortHash("bridge|" + link + "|" + title)
+			key := "http:" + id
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			b.putCached(StreamPayload{
+				ID:        id,
+				URL:       link,
+				Filename:  title,
+				Title:     title,
+				Size:      size,
+				MediaType: mediaType,
+				IMDbID:    itemIMDb,
+				CreatedAt: time.Now().Unix(),
+			})
+			out = append(out, ResolvedStream{
+				ID:       id,
+				Kind:     "http",
+				Title:    title,
+				Filename: title,
+				Size:     size,
+				URL:      link,
+				IMDbID:   itemIMDb,
+			})
+		}
+	}
+	return out, nil
+}
+
+func isTorrentURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Path), ".torrent")
+}
+
+func sanitizeTitleLine(s string) string {
+	s = strings.TrimSpace(s)
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func normalizeIMDbDigits(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimPrefix(s, "tt")
+	if s == "" {
+		return ""
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return ""
+		}
+	}
+	return s
+}
+
+func normalizeInfoHash(raw string) (string, bool) {
+	h := strings.TrimSpace(raw)
+	if hexHashRe.MatchString(h) {
+		return strings.ToLower(h), true
+	}
+	if base32HashRe.MatchString(h) {
+		return strings.ToUpper(h), true
+	}
+	return "", false
+}
+
+func extractHashFromMagnet(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	for _, xt := range u.Query()["xt"] {
+		if h, ok := strings.CutPrefix(strings.ToLower(xt), "urn:btih:"); ok {
+			if norm, valid := normalizeInfoHash(h); valid {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
+func buildMagnetURI(infoHash, displayName string) string {
+	var sb strings.Builder
+	sb.WriteString("magnet:?xt=urn:btih:")
+	sb.WriteString(infoHash)
+	if displayName != "" {
+		sb.WriteString("&dn=")
+		sb.WriteString(url.QueryEscape(displayName))
+	}
+	return sb.String()
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:12])
+}
+
+func (b *StremnabBridge) putCached(p StreamPayload) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, exists := b.cache[p.ID]; !exists {
+		b.order = append(b.order, p.ID)
+		for len(b.order) > maxCachedStreams {
+			evict := b.order[0]
+			b.order = b.order[1:]
+			delete(b.cache, evict)
+		}
+	}
+	b.cache[p.ID] = p
+	b.saveCacheLocked()
+}
+
+func (b *StremnabBridge) getCached(id string) (StreamPayload, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.cache[id]
+	return p, ok
+}
+
+func (b *StremnabBridge) loadCache() {
+	if b.storeFP == "" {
+		return
+	}
+	raw, err := os.ReadFile(b.storeFP)
+	if err != nil {
+		return
+	}
+	var items []StreamPayload
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return
+	}
+	for _, it := range items {
+		if it.ID == "" || it.URL == "" {
+			continue
+		}
+		b.cache[it.ID] = it
+		b.order = append(b.order, it.ID)
+	}
+}
+
+func (b *StremnabBridge) saveCacheLocked() {
+	if b.storeFP == "" {
+		return
+	}
+	items := make([]StreamPayload, 0, len(b.order))
+	for _, id := range b.order {
+		if p, ok := b.cache[id]; ok {
+			items = append(items, p)
+		}
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	tmp := b.storeFP + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, b.storeFP)
+}
+
+// --- Torznab XML serialization ---
+
+type torznabCapsDoc struct {
+	XMLName xml.Name `xml:"caps"`
+	Limits  struct {
+		Max     int `xml:"max,attr"`
+		Default int `xml:"default,attr"`
+	} `xml:"limits"`
+	Searching struct {
+		Search      torznabSearchCap `xml:"search"`
+		TVSearch    torznabSearchCap `xml:"tv-search"`
+		MovieSearch torznabSearchCap `xml:"movie-search"`
+	} `xml:"searching"`
+	Categories struct {
+		Category []torznabCategory `xml:"category"`
+	} `xml:"categories"`
+}
+
+type torznabSearchCap struct {
+	Available       string `xml:"available,attr"`
+	SupportedParams string `xml:"supportedParams,attr"`
+}
+
+type torznabCategory struct {
+	ID   int    `xml:"id,attr"`
+	Name string `xml:"name,attr"`
+}
+
+func marshalCapsXML() ([]byte, error) {
+	var doc torznabCapsDoc
+	doc.Limits.Max = 100
+	doc.Limits.Default = 100
+	doc.Searching.Search = torznabSearchCap{Available: "yes", SupportedParams: "q"}
+	doc.Searching.TVSearch = torznabSearchCap{Available: "yes", SupportedParams: "q,imdbid,season,ep"}
+	doc.Searching.MovieSearch = torznabSearchCap{Available: "yes", SupportedParams: "q,imdbid"}
+	doc.Categories.Category = []torznabCategory{
+		{ID: 2000, Name: "Movies"},
+		{ID: 5000, Name: "TV"},
+	}
+	out, err := xml.MarshalIndent(&doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(xml.Header), out...), nil
+}
+
+type torznabRSSDoc struct {
+	XMLName xml.Name          `xml:"rss"`
+	Version string            `xml:"version,attr"`
+	Xmlns   string            `xml:"xmlns:torznab,attr"`
+	Channel torznabRSSChannel `xml:"channel"`
+}
+
+type torznabRSSChannel struct {
+	Title string           `xml:"title"`
+	Items []torznabRSSItem `xml:"item"`
+}
+
+type torznabRSSItem struct {
+	Title     string             `xml:"title"`
+	GUID      torznabGUID        `xml:"guid"`
+	Link      string             `xml:"link"`
+	Size      int64              `xml:"size,omitempty"`
+	PubDate   string             `xml:"pubDate"`
+	Enclosure torznabEnclosure   `xml:"enclosure"`
+	Attrs     []torznabAttribute `xml:"torznab:attr"`
+}
+
+type torznabGUID struct {
+	IsPermaLink string `xml:"isPermaLink,attr"`
+	Value       string `xml:",chardata"`
+}
+
+type torznabEnclosure struct {
+	URL    string `xml:"url,attr"`
+	Length int64  `xml:"length,attr"`
+	Type   string `xml:"type,attr"`
+}
+
+type torznabAttribute struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:"value,attr"`
+}
+
+func marshalTorznabRSS(items []ResolvedStream) ([]byte, error) {
+	now := time.Now().UTC().Format(time.RFC1123Z)
+	doc := torznabRSSDoc{
+		Version: "2.0",
+		Xmlns:   "http://torznab.com/schemas/2015/feed",
+		Channel: torznabRSSChannel{
+			Title: "Stremnab",
+			Items: make([]torznabRSSItem, 0, len(items)),
+		},
+	}
+
+	for _, it := range items {
+		var link, encType, guid string
+		attrs := make([]torznabAttribute, 0, 5)
+		if it.Size > 0 {
+			attrs = append(attrs, torznabAttribute{Name: "size", Value: strconv.FormatInt(it.Size, 10)})
+		}
+		if it.IMDbID != "" {
+			attrs = append(attrs, torznabAttribute{Name: "imdbid", Value: it.IMDbID})
+		}
+
+		if it.Kind == "http" {
+			link = "plugin://stremnab/get?id=" + url.QueryEscape(it.ID)
+			encType = "application/x-stremio-http"
+			guid = "stremnab-http-" + it.ID
+		} else {
+			link = it.Magnet
+			encType = "application/x-bittorrent"
+			guid = "stremnab-bt-" + it.ID
+			if hexHashRe.MatchString(it.InfoHash) {
+				attrs = append(attrs, torznabAttribute{Name: "infohash", Value: strings.ToLower(it.InfoHash)})
+			}
+			attrs = append(attrs, torznabAttribute{Name: "magneturl", Value: it.Magnet})
+			if it.Seeders != nil {
+				attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(*it.Seeders)})
+			}
+		}
+
+		doc.Channel.Items = append(doc.Channel.Items, torznabRSSItem{
+			Title:   it.Title,
+			GUID:    torznabGUID{IsPermaLink: "false", Value: guid},
+			Link:    link,
+			Size:    it.Size,
+			PubDate: now,
+			Enclosure: torznabEnclosure{
+				URL:    link,
+				Length: it.Size,
+				Type:   encType,
+			},
+			Attrs: attrs,
+		})
+	}
+
+	out, err := xml.MarshalIndent(&doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(xml.Header), out...), nil
+}
+
+type torznabErrorDoc struct {
+	XMLName     xml.Name `xml:"error"`
+	Code        int      `xml:"code,attr"`
+	Description string   `xml:"description,attr"`
+}
+
+func torznabError(status, code int, desc string) FeedAnswer {
+	b, _ := xml.Marshal(torznabErrorDoc{Code: code, Description: desc})
+	return FeedAnswer{
+		Status: status,
+		Type:   "application/xml; charset=utf-8",
+		Body:   append([]byte(xml.Header), b...),
+	}
+}

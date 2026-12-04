@@ -1,0 +1,5 @@
+build/
+*.exe
+*.test
+.DS_Store
+

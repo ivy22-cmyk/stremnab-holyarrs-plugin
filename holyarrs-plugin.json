@@ -1,0 +1,67 @@
+{
+  "id": "stremnab",
+  "name": "Stremnab (Stremio & Debrid)",
+  "version": "1.0.0",
+  "author": "ivy22-cmyk",
+  "developers": [
+    "ivy22-cmyk"
+  ],
+  "description": "Bridge HolyArrs to your self-hosted Stremnab server for HTTP/Debrid downloads and BitTorrent magnets.",
+  "long_description": "Connects HolyArrs to your self-hosted Stremnab server as both a Torznab release source and a custom HTTP/Debrid download client. Your self-hosted Stremnab instance resolves any Stremio addon in its Web UI unrestricted, while this plugin downloads HTTP/Debrid streams into its managed staging area so HolyArrs's importer places and organizes Movies and TV shows into your library folders automatically.",
+  "how_it_works": [
+    "Install Stremnab and add stremnab:8787 in Also allow your own server.",
+    "In Settings, enter your self-hosted Stremnab server URL (for example http://stremnab:8787).",
+    "Add the Stremnab Torznab Source under Settings, Sources, From a plugin (uses plugin://stremnab with type stremio-http).",
+    "Add the Stremnab Downloader under Settings, Downloaders, From a plugin (uses plugin://stremnab with type stremio-http).",
+    "Search and grab titles in HolyArrs; HTTP/Debrid streams download automatically and HolyArrs imports them into your Movie and TV library folders.",
+    "Track HTTP/download progress, speed, and ETA directly in HolyArrs's built-in Downloads view and Home widget."
+  ],
+  "whats_new": "Initial public release (v1.0.0) bridging HolyArrs to self-hosted Stremnab for Torznab search, HTTP/Debrid downloads, and BitTorrent magnets.",
+  "category": "Downloads",
+  "licence": "AGPL-3.0",
+  "repo": "https://github.com/ivy22-cmyk/stremnab-holyarrs-plugin",
+  "support_email": "ivy22.cmyk@gmail.com",
+  "support_url": "https://github.com/ivy22-cmyk/stremnab-holyarrs-plugin/issues",
+  "icon_file": "icon.svg",
+  "min_app_version": "1.3.6",
+  "download_types": [
+    "stremio-http"
+  ],
+  "access": {
+    "hosts": [],
+    "folders": [],
+    "actions": [
+      "sources.releases",
+      "sources.downloader",
+      "pages.home-widget"
+    ]
+  },
+  "settings": [
+    {
+      "key": "stremnab_url",
+      "label": "Self-hosted Stremnab URL",
+      "type": "text",
+      "help": "Base URL of your Stremnab server (e.g. http://stremnab:8787). Also add stremnab:8787 under Also allow your own server."
+    },
+    {
+      "key": "stremnab_api_key",
+      "label": "Stremnab API key",
+      "type": "secret",
+      "help": "Optional Torznab API key if configured on your Stremnab server."
+    },
+    {
+      "key": "enable_http",
+      "label": "Enable HTTP and Debrid downloads",
+      "type": "toggle",
+      "default": true,
+      "help": "Ingest direct HTTP/HTTPS and Debrid resolver streams via the stremio-http downloader."
+    },
+    {
+      "key": "enable_torrents",
+      "label": "Enable BitTorrent infoHash magnets",
+      "type": "toggle",
+      "default": true,
+      "help": "Emit torrent and magnet releases for HolyArrs's configured torrent downloader."
+    }
+  ]
+}

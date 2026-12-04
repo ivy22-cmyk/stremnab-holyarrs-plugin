@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="stremnab-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="55%" stop-color="#6d28d9"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="stremnab-accent" x1="15" y1="46" x2="50" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#stremnab-bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+  <!-- Stream Play Mark -->
+  <path d="M23 18.5C23 16.9 24.75 15.9 26.15 16.75L44.2 27.75C45.55 28.55 45.55 30.5 44.2 31.3L26.15 42.3C24.75 43.15 23 42.15 23 40.55V18.5Z" fill="#ffffff"/>
+  <!-- Torznab Bridge Arc & Node -->
+  <path d="M16 46.5C22.5 52.5 34.5 52.5 42.5 47.5" stroke="url(#stremnab-accent)" stroke-width="4.2" stroke-linecap="round"/>
+  <circle cx="47.5" cy="44.5" r="4.5" fill="#38bdf8"/>
+</svg>
