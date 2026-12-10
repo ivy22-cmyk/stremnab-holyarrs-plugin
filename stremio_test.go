@@ -282,3 +282,66 @@ func TestStremnabBridgePreservesTorznabAttrsAndQueries(t *testing.T) {
 		t.Fatalf("unexpected general search query[3]: %v", seenQueries[3])
 	}
 }
+
+func TestStremnabBridgeMagnetLinkOnlyAndDefaultSeeders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Stremnab</title>
+    <item>
+      <title>Show.S01E01.1080p.WEB-DL-GRP</title>
+      <link>magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&amp;dn=Show</link>
+      <torznab:attr name="imdbid" value="0445883"/>
+      <torznab:attr name="size" value="123456789"/>
+    </item>
+    <item>
+      <title>Show.S01E02.1080p.WEB-DL-GRP</title>
+      <link>magnet:?xt=urn:btih:1111111111111111111111111111111111111111&amp;dn=Show2</link>
+      <torznab:attr name="seeders" value="0"/>
+    </item>
+  </channel>
+</rss>`))
+	}))
+	defer srv.Close()
+
+	bridge := NewStremnabBridge(BridgeConfig{
+		StremnabURL:    NormalizeServerURL(srv.URL),
+		EnableHTTP:     true,
+		EnableTorrents: true,
+		DataDir:        t.TempDir(),
+	}, srv.Client())
+
+	ans := bridge.HandleFeedCall(context.Background(), FeedCall{
+		Method: "GET",
+		Path:   "/api",
+		Query:  "t=search&q=Show",
+	})
+	if ans.Status != http.StatusOK {
+		t.Fatalf("status = %d: %s", ans.Status, ans.Body)
+	}
+
+	var rss torznabRSSInDoc
+	if err := xml.Unmarshal(ans.Body, &rss); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, ans.Body)
+	}
+	if len(rss.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(rss.Items))
+	}
+
+	for i, it := range rss.Items {
+		if it.Enclosure.Type != "application/x-bittorrent" || !strings.HasPrefix(it.Enclosure.URL, "magnet:") {
+			t.Fatalf("item[%d] expected torrent enclosure, got %+v", i, it.Enclosure)
+		}
+		var gotSeeders string
+		for _, a := range it.Attrs {
+			if a.Name == "seeders" {
+				gotSeeders = a.Value
+			}
+		}
+		if gotSeeders != "1" {
+			t.Fatalf("item[%d] expected default seeders=1, got %q", i, gotSeeders)
+		}
+	}
+}

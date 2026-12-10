@@ -267,7 +267,7 @@ type torznabRSSInDoc struct {
 		Attrs []struct {
 			Name  string `xml:"name,attr"`
 			Value string `xml:"value,attr"`
-		} `xml:"attr"`
+		} `xml:"http://torznab.com/schemas/2015/feed attr"`
 	} `xml:"channel>item"`
 }
 
@@ -414,9 +414,11 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 			itemEp = bq.Ep
 		}
 
-		link := strings.TrimSpace(it.Enclosure.URL)
+		encURL := strings.TrimSpace(it.Enclosure.URL)
+		itemLink := strings.TrimSpace(it.Link)
+		link := encURL
 		if link == "" {
-			link = strings.TrimSpace(it.Link)
+			link = itemLink
 		}
 		if link == "" {
 			if strings.HasPrefix(strings.ToLower(magnetURL), "magnet:") {
@@ -429,22 +431,28 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 			continue
 		}
 
+		var directMagnet string
+		for _, candidate := range []string{encURL, itemLink, magnetURL} {
+			if strings.HasPrefix(strings.ToLower(candidate), "magnet:") {
+				directMagnet = candidate
+				break
+			}
+		}
+
 		lowerLink := strings.ToLower(link)
 		isHTTP := strings.HasPrefix(lowerLink, "http://") || strings.HasPrefix(lowerLink, "https://")
 		isTorrentFile := isHTTP && isTorrentURL(link)
-		isTorrent := strings.HasPrefix(lowerLink, "magnet:") ||
+		isTorrent := directMagnet != "" ||
 			isTorrentFile ||
-			(!isHTTP && (strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent") || magnetURL != "" || infoHash != ""))
+			(!isHTTP && (strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent") || infoHash != ""))
 
 		if isTorrent {
 			if !b.cfg.EnableTorrents {
 				continue
 			}
-			magnet := link
-			if !strings.HasPrefix(strings.ToLower(magnet), "magnet:") {
-				if strings.HasPrefix(strings.ToLower(magnetURL), "magnet:") {
-					magnet = magnetURL
-				} else if infoHash != "" {
+			magnet := directMagnet
+			if magnet == "" {
+				if infoHash != "" {
 					magnet = buildMagnetURI(infoHash, title)
 				} else {
 					continue
@@ -452,6 +460,10 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 			}
 			if infoHash == "" {
 				infoHash = extractHashFromMagnet(magnet)
+			}
+			if seeders == nil || *seeders <= 0 {
+				one := 1
+				seeders = &one
 			}
 			key := "torrent:" + strings.ToLower(infoHash)
 			if infoHash == "" {
