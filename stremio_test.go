@@ -147,3 +147,138 @@ func TestStremnabBridgeMovieSeriesAndGet(t *testing.T) {
 		t.Fatalf("unexpected tv answer: %d %s", tvAns.Status, tvAns.Body)
 	}
 }
+
+func TestStremnabBridgePreservesTorznabAttrsAndQueries(t *testing.T) {
+	var seenQueries []url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQueries = append(seenQueries, r.URL.Query())
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Stremnab</title>
+    <item>
+      <title>Koffee.With.Karan.(2026).S09E01.1080p.WEB-DL.H.264.AAC.2.0-DUS [MediaFusion | Midnight]</title>
+      <link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Koffee</link>
+      <size>1647097279</size>
+      <enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Koffee" length="1647097279" type="application/x-bittorrent"/>
+      <torznab:attr name="imdbid" value="0445883"/>
+      <torznab:attr name="imdb" value="0445883"/>
+      <torznab:attr name="season" value="9"/>
+      <torznab:attr name="episode" value="1"/>
+      <torznab:attr name="category" value="5000"/>
+      <torznab:attr name="category" value="5040"/>
+      <torznab:attr name="seeders" value="1"/>
+      <torznab:attr name="size" value="1647097279"/>
+    </item>
+    <item>
+      <title>Koffee.With.Karan.(2026).S09E01.1080p.Direct [Debrid]</title>
+      <link>https://debrid.example.local/stream/abc</link>
+      <size></size>
+      <enclosure url="https://debrid.example.local/stream/abc" length="" type="video/x-matroska"/>
+      <torznab:attr name="imdbid" value="0445883"/>
+      <torznab:attr name="season" value="9"/>
+      <torznab:attr name="episode" value="1"/>
+      <torznab:attr name="category" value="5040"/>
+      <torznab:attr name="seeders" value="100"/>
+      <torznab:attr name="size" value="1647097279"/>
+    </item>
+  </channel>
+</rss>`))
+	}))
+	defer srv.Close()
+
+	bridge := NewStremnabBridge(BridgeConfig{
+		StremnabURL:    NormalizeServerURL(srv.URL),
+		EnableHTTP:     true,
+		EnableTorrents: true,
+		DataDir:        t.TempDir(),
+	}, srv.Client())
+
+	// Episode search with cat
+	ans := bridge.HandleFeedCall(context.Background(), FeedCall{
+		Method: "GET",
+		Path:   "/api",
+		Query:  "t=tvsearch&imdbid=tt0445883&season=9&ep=1&cat=5000,5040",
+	})
+	if ans.Status != http.StatusOK {
+		t.Fatalf("tvsearch status = %d: %s", ans.Status, ans.Body)
+	}
+	var rss torznabRSSInDoc
+	if err := xml.Unmarshal(ans.Body, &rss); err != nil {
+		t.Fatalf("unmarshal rss: %v\n%s", err, ans.Body)
+	}
+	if len(rss.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d\n%s", len(rss.Items), ans.Body)
+	}
+
+	hasAttr := func(attrs []struct {
+		Name  string `xml:"name,attr"`
+		Value string `xml:"value,attr"`
+	}, name, val string) bool {
+		for _, a := range attrs {
+			if a.Name == name && a.Value == val {
+				return true
+			}
+		}
+		return false
+	}
+
+	bt := rss.Items[0]
+	for _, want := range [][2]string{
+		{"imdbid", "0445883"},
+		{"season", "9"},
+		{"episode", "1"},
+		{"category", "5000"},
+		{"category", "5040"},
+		{"seeders", "1"},
+		{"size", "1647097279"},
+		{"infohash", "0123456789abcdef0123456789abcdef01234567"},
+	} {
+		if !hasAttr(bt.Attrs, want[0], want[1]) {
+			t.Fatalf("torrent item missing attr %s=%s; got %+v", want[0], want[1], bt.Attrs)
+		}
+	}
+
+	httpItem := rss.Items[1]
+	for _, want := range [][2]string{
+		{"imdbid", "0445883"},
+		{"season", "9"},
+		{"episode", "1"},
+		{"category", "5040"},
+		{"seeders", "100"},
+		{"size", "1647097279"},
+	} {
+		if !hasAttr(httpItem.Attrs, want[0], want[1]) {
+			t.Fatalf("http item missing attr %s=%s; got %+v", want[0], want[1], httpItem.Attrs)
+		}
+	}
+
+	// Season-pack search (no ep), tvdbid-only search, and general search with imdbid
+	for _, q := range []string{
+		"t=tvsearch&imdbid=tt0445883&season=9",
+		"t=tvsearch&tvdbid=12345&season=9&ep=1",
+		"t=search&imdbid=0445883&q=Koffee+With+Karan&cat=5000",
+	} {
+		res := bridge.HandleFeedCall(context.Background(), FeedCall{Method: "GET", Path: "/api", Query: q})
+		if res.Status != http.StatusOK {
+			t.Fatalf("query %q status = %d", q, res.Status)
+		}
+	}
+
+	if len(seenQueries) != 4 {
+		t.Fatalf("expected 4 upstream queries, got %d", len(seenQueries))
+	}
+	if seenQueries[0].Get("cat") != "5000,5040" || seenQueries[0].Get("imdbid") != "0445883" {
+		t.Fatalf("unexpected query[0]: %v", seenQueries[0])
+	}
+	if seenQueries[1].Get("imdbid") != "0445883" || seenQueries[1].Get("season") != "9" || seenQueries[1].Get("ep") != "" {
+		t.Fatalf("unexpected season-pack query[1]: %v", seenQueries[1])
+	}
+	if seenQueries[2].Get("tvdbid") != "12345" || seenQueries[2].Get("season") != "9" || seenQueries[2].Get("ep") != "1" {
+		t.Fatalf("unexpected tvdbid query[2]: %v", seenQueries[2])
+	}
+	if seenQueries[3].Get("imdbid") != "0445883" || seenQueries[3].Get("q") != "Koffee With Karan" || seenQueries[3].Get("cat") != "5000" {
+		t.Fatalf("unexpected general search query[3]: %v", seenQueries[3])
+	}
+}

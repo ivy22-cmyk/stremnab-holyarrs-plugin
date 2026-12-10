@@ -56,16 +56,20 @@ type StreamPayload struct {
 
 // ResolvedStream is a normalized Torznab item produced by the bridge.
 type ResolvedStream struct {
-	ID       string
-	Kind     string // "http" or "torrent"
-	Title    string
-	Filename string
-	Size     int64
-	URL      string
-	InfoHash string
-	Magnet   string
-	Seeders  *int
-	IMDbID   string
+	ID         string
+	Kind       string // "http" or "torrent"
+	Title      string
+	Filename   string
+	Size       int64
+	URL        string
+	InfoHash   string
+	Magnet     string
+	Seeders    *int
+	IMDbID     string
+	TVDbID     string
+	Season     string
+	Episode    string
+	Categories []string
 }
 
 // StremnabBridge queries a self-hosted Stremnab Torznab server and implements
@@ -161,23 +165,46 @@ func (b *StremnabBridge) handleTorznabAPI(ctx context.Context, rawQuery string) 
 	}
 
 	var items []ResolvedStream
+	cat := strings.TrimSpace(q.Get("cat"))
+	imdbDigits := normalizeIMDbDigits(q.Get("imdbid"))
+	tvdbID := strings.TrimSpace(q.Get("tvdbid"))
+	season := strings.TrimSpace(q.Get("season"))
+	ep := strings.TrimSpace(q.Get("ep"))
+	queryText := strings.TrimSpace(q.Get("q"))
+
 	switch action {
 	case "movie":
-		if imdbDigits := normalizeIMDbDigits(q.Get("imdbid")); imdbDigits != "" {
-			items, err = b.queryBridge(ctx, "movie", imdbDigits, "", "", q.Get("q"))
-		} else if strings.TrimSpace(q.Get("q")) != "" {
-			items, err = b.queryBridge(ctx, "movie", "", "", "", q.Get("q"))
+		if imdbDigits != "" || queryText != "" {
+			items, err = b.queryBridge(ctx, bridgeQuery{
+				Action:     "movie",
+				IMDbDigits: imdbDigits,
+				Query:      queryText,
+				Cat:        cat,
+			})
 		}
 	case "tvsearch":
-		imdbDigits := normalizeIMDbDigits(q.Get("imdbid"))
-		season := strings.TrimSpace(q.Get("season"))
-		ep := strings.TrimSpace(q.Get("ep"))
-		if (imdbDigits != "" && season != "" && ep != "" && !strings.Contains(ep, "/")) || strings.TrimSpace(q.Get("q")) != "" {
-			items, err = b.queryBridge(ctx, "tvsearch", imdbDigits, season, ep, q.Get("q"))
+		if imdbDigits != "" || tvdbID != "" || queryText != "" {
+			items, err = b.queryBridge(ctx, bridgeQuery{
+				Action:     "tvsearch",
+				IMDbDigits: imdbDigits,
+				TVDbID:     tvdbID,
+				Season:     season,
+				Ep:         ep,
+				Query:      queryText,
+				Cat:        cat,
+			})
 		}
 	case "search", "":
-		if strings.TrimSpace(q.Get("q")) != "" {
-			items, err = b.queryBridge(ctx, "search", "", "", "", q.Get("q"))
+		if queryText != "" || imdbDigits != "" || tvdbID != "" {
+			items, err = b.queryBridge(ctx, bridgeQuery{
+				Action:     "search",
+				IMDbDigits: imdbDigits,
+				TVDbID:     tvdbID,
+				Season:     season,
+				Ep:         ep,
+				Query:      queryText,
+				Cat:        cat,
+			})
 		}
 		// Empty t=search (HolyArrs feed/connectivity check) returns a valid empty RSS channel.
 	default:
@@ -215,15 +242,26 @@ func (b *StremnabBridge) handleGetStream(rawQuery string) FeedAnswer {
 	return FeedAnswer{Status: http.StatusOK, Type: "application/json", Body: raw}
 }
 
+type bridgeQuery struct {
+	Action     string
+	IMDbDigits string
+	TVDbID     string
+	Season     string
+	Ep         string
+	Query      string
+	Cat        string
+}
+
 type torznabRSSInDoc struct {
 	Items []struct {
-		Title     string `xml:"title"`
-		GUID      string `xml:"guid"`
-		Link      string `xml:"link"`
-		Size      int64  `xml:"size"`
-		Enclosure struct {
+		Title      string   `xml:"title"`
+		GUID       string   `xml:"guid"`
+		Link       string   `xml:"link"`
+		Size       string   `xml:"size"`
+		Categories []string `xml:"category"`
+		Enclosure  struct {
 			URL    string `xml:"url,attr"`
-			Length int64  `xml:"length,attr"`
+			Length string `xml:"length,attr"`
 			Type   string `xml:"type,attr"`
 		} `xml:"enclosure"`
 		Attrs []struct {
@@ -233,27 +271,33 @@ type torznabRSSInDoc struct {
 	} `xml:"channel>item"`
 }
 
-func (b *StremnabBridge) queryBridge(ctx context.Context, action, imdbDigits, season, ep, queryText string) ([]ResolvedStream, error) {
+func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]ResolvedStream, error) {
 	v := url.Values{}
-	v.Set("t", action)
-	if imdbDigits != "" {
-		v.Set("imdbid", imdbDigits)
+	v.Set("t", bq.Action)
+	if bq.IMDbDigits != "" {
+		v.Set("imdbid", bq.IMDbDigits)
 	}
-	if season != "" {
-		v.Set("season", season)
+	if bq.TVDbID != "" {
+		v.Set("tvdbid", bq.TVDbID)
 	}
-	if ep != "" {
-		v.Set("ep", ep)
+	if bq.Season != "" {
+		v.Set("season", bq.Season)
 	}
-	if q := strings.TrimSpace(queryText); q != "" {
-		v.Set("q", q)
+	if bq.Ep != "" {
+		v.Set("ep", bq.Ep)
+	}
+	if bq.Query != "" {
+		v.Set("q", bq.Query)
+	}
+	if bq.Cat != "" {
+		v.Set("cat", bq.Cat)
 	}
 	if b.cfg.StremnabAPIKey != "" {
 		v.Set("apikey", b.cfg.StremnabAPIKey)
 	}
 
 	mediaType := "movie"
-	if action == "tvsearch" {
+	if bq.Action == "tvsearch" {
 		mediaType = "series"
 	}
 
@@ -301,25 +345,31 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, action, imdbDigits, se
 		if title == "" {
 			continue
 		}
-		link := strings.TrimSpace(it.Enclosure.URL)
-		if link == "" {
-			link = strings.TrimSpace(it.Link)
-		}
-		if link == "" {
-			continue
-		}
-		size := it.Enclosure.Length
+
+		size := parsePositiveInt64(it.Enclosure.Length)
 		if size == 0 {
-			size = it.Size
+			size = parsePositiveInt64(it.Size)
 		}
 
-		var infoHash, magnetURL, itemIMDb string
+		var infoHash, magnetURL, itemIMDb, itemTVDb, itemSeason, itemEp string
 		var seeders *int
+		var categories []string
+		catSeen := make(map[string]bool)
+		addCategory := func(raw string) {
+			c := strings.TrimSpace(raw)
+			if c != "" && !catSeen[c] {
+				catSeen[c] = true
+				categories = append(categories, c)
+			}
+		}
+		for _, c := range it.Categories {
+			addCategory(c)
+		}
 		for _, a := range it.Attrs {
-			switch strings.ToLower(a.Name) {
+			switch strings.ToLower(strings.TrimSpace(a.Name)) {
 			case "size":
 				if size == 0 {
-					size, _ = strconv.ParseInt(strings.TrimSpace(a.Value), 10, 64)
+					size = parsePositiveInt64(a.Value)
 				}
 			case "infohash":
 				if norm, ok := normalizeInfoHash(a.Value); ok {
@@ -332,11 +382,51 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, action, imdbDigits, se
 					seeders = &n
 				}
 			case "imdb", "imdbid":
-				itemIMDb = normalizeIMDbDigits(a.Value)
+				if norm := normalizeIMDbDigits(a.Value); norm != "" {
+					itemIMDb = norm
+				}
+			case "tvdbid":
+				if v := strings.TrimSpace(a.Value); v != "" {
+					itemTVDb = v
+				}
+			case "season":
+				if v := strings.TrimSpace(a.Value); v != "" {
+					itemSeason = v
+				}
+			case "episode":
+				if v := strings.TrimSpace(a.Value); v != "" {
+					itemEp = v
+				}
+			case "category":
+				addCategory(a.Value)
 			}
 		}
 		if itemIMDb == "" {
-			itemIMDb = imdbDigits
+			itemIMDb = bq.IMDbDigits
+		}
+		if itemTVDb == "" {
+			itemTVDb = bq.TVDbID
+		}
+		if itemSeason == "" {
+			itemSeason = bq.Season
+		}
+		if itemEp == "" {
+			itemEp = bq.Ep
+		}
+
+		link := strings.TrimSpace(it.Enclosure.URL)
+		if link == "" {
+			link = strings.TrimSpace(it.Link)
+		}
+		if link == "" {
+			if strings.HasPrefix(strings.ToLower(magnetURL), "magnet:") {
+				link = magnetURL
+			} else if infoHash != "" {
+				link = buildMagnetURI(infoHash, title)
+			}
+		}
+		if link == "" {
+			continue
 		}
 
 		lowerLink := strings.ToLower(link)
@@ -376,14 +466,18 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, action, imdbDigits, se
 				id = shortHash(magnet)
 			}
 			out = append(out, ResolvedStream{
-				ID:       id,
-				Kind:     "torrent",
-				Title:    title,
-				Size:     size,
-				InfoHash: infoHash,
-				Magnet:   magnet,
-				Seeders:  seeders,
-				IMDbID:   itemIMDb,
+				ID:         id,
+				Kind:       "torrent",
+				Title:      title,
+				Size:       size,
+				InfoHash:   infoHash,
+				Magnet:     magnet,
+				Seeders:    seeders,
+				IMDbID:     itemIMDb,
+				TVDbID:     itemTVDb,
+				Season:     itemSeason,
+				Episode:    itemEp,
+				Categories: categories,
 			})
 			continue
 		}
@@ -409,17 +503,30 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, action, imdbDigits, se
 				CreatedAt: time.Now().Unix(),
 			})
 			out = append(out, ResolvedStream{
-				ID:       id,
-				Kind:     "http",
-				Title:    title,
-				Filename: title,
-				Size:     size,
-				URL:      link,
-				IMDbID:   itemIMDb,
+				ID:         id,
+				Kind:       "http",
+				Title:      title,
+				Filename:   title,
+				Size:       size,
+				URL:        link,
+				Seeders:    seeders,
+				IMDbID:     itemIMDb,
+				TVDbID:     itemTVDb,
+				Season:     itemSeason,
+				Episode:    itemEp,
+				Categories: categories,
 			})
 		}
 	}
 	return out, nil
+}
+
+func parsePositiveInt64(raw string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func isTorrentURL(raw string) bool {
@@ -593,7 +700,7 @@ func marshalCapsXML() ([]byte, error) {
 	doc.Limits.Max = 100
 	doc.Limits.Default = 100
 	doc.Searching.Search = torznabSearchCap{Available: "yes", SupportedParams: "q"}
-	doc.Searching.TVSearch = torznabSearchCap{Available: "yes", SupportedParams: "q,imdbid,season,ep"}
+	doc.Searching.TVSearch = torznabSearchCap{Available: "yes", SupportedParams: "q,imdbid,tvdbid,season,ep"}
 	doc.Searching.MovieSearch = torznabSearchCap{Available: "yes", SupportedParams: "q,imdbid"}
 	doc.Categories.Category = []torznabCategory{
 		{ID: 2000, Name: "Movies"},
@@ -657,12 +764,27 @@ func marshalTorznabRSS(items []ResolvedStream) ([]byte, error) {
 
 	for _, it := range items {
 		var link, encType, guid string
-		attrs := make([]torznabAttribute, 0, 5)
+		attrs := make([]torznabAttribute, 0, 8+len(it.Categories))
+		for _, cat := range it.Categories {
+			attrs = append(attrs, torznabAttribute{Name: "category", Value: cat})
+		}
 		if it.Size > 0 {
 			attrs = append(attrs, torznabAttribute{Name: "size", Value: strconv.FormatInt(it.Size, 10)})
 		}
 		if it.IMDbID != "" {
 			attrs = append(attrs, torznabAttribute{Name: "imdbid", Value: it.IMDbID})
+		}
+		if it.TVDbID != "" {
+			attrs = append(attrs, torznabAttribute{Name: "tvdbid", Value: it.TVDbID})
+		}
+		if it.Season != "" {
+			attrs = append(attrs, torznabAttribute{Name: "season", Value: it.Season})
+		}
+		if it.Episode != "" {
+			attrs = append(attrs, torznabAttribute{Name: "episode", Value: it.Episode})
+		}
+		if it.Seeders != nil {
+			attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(*it.Seeders)})
 		}
 
 		if it.Kind == "http" {
@@ -677,9 +799,6 @@ func marshalTorznabRSS(items []ResolvedStream) ([]byte, error) {
 				attrs = append(attrs, torznabAttribute{Name: "infohash", Value: strings.ToLower(it.InfoHash)})
 			}
 			attrs = append(attrs, torznabAttribute{Name: "magneturl", Value: it.Magnet})
-			if it.Seeders != nil {
-				attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(*it.Seeders)})
-			}
 		}
 
 		doc.Channel.Items = append(doc.Channel.Items, torznabRSSItem{
