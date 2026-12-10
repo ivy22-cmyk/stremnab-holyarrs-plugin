@@ -212,8 +212,20 @@ func (b *StremnabBridge) handleTorznabAPI(ctx context.Context, rawQuery string) 
 	}
 
 	if err != nil {
+		log.Printf("bridge: action=%q url=%q query=%q items=0 torrent=0 http=0 err=%v", action, b.cfg.StremnabURL, rawQuery, err)
 		return torznabError(http.StatusBadGateway, 900, "stremnab server query failed: "+err.Error())
 	}
+
+	var torrentCount, httpCount int
+	for _, it := range items {
+		if it.Kind == "http" {
+			httpCount++
+		} else {
+			torrentCount++
+		}
+	}
+	log.Printf("bridge: action=%q url=%q query=%q items=%d torrent=%d http=%d err=<nil>",
+		action, b.cfg.StremnabURL, rawQuery, len(items), torrentCount, httpCount)
 
 	body, err := marshalTorznabRSS(items)
 	if err != nil {
@@ -441,24 +453,25 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 
 		lowerLink := strings.ToLower(link)
 		isHTTP := strings.HasPrefix(lowerLink, "http://") || strings.HasPrefix(lowerLink, "https://")
-		isTorrentFile := isHTTP && isTorrentURL(link)
 		isTorrent := directMagnet != "" ||
-			isTorrentFile ||
-			(!isHTTP && (strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent") || infoHash != ""))
+			magnetURL != "" ||
+			infoHash != "" ||
+			hasTorrentURLHint(encURL) ||
+			hasTorrentURLHint(itemLink) ||
+			(!isHTTP && strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent"))
 
 		if isTorrent {
 			if !b.cfg.EnableTorrents {
 				continue
 			}
 			magnet := directMagnet
-			if magnet == "" {
-				if infoHash != "" {
-					magnet = buildMagnetURI(infoHash, title)
-				} else {
-					continue
-				}
+			if magnet == "" && infoHash != "" {
+				magnet = buildMagnetURI(strings.ToLower(infoHash), title)
 			}
-			if infoHash == "" {
+			if magnet == "" && !isHTTP {
+				continue
+			}
+			if infoHash == "" && magnet != "" {
 				infoHash = extractHashFromMagnet(magnet)
 			}
 			if seeders == nil || *seeders <= 0 {
@@ -467,7 +480,11 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 			}
 			key := "torrent:" + strings.ToLower(infoHash)
 			if infoHash == "" {
-				key = "torrent:" + shortHash(magnet)
+				if magnet != "" {
+					key = "torrent:" + shortHash(magnet)
+				} else {
+					key = "torrent:" + shortHash(link)
+				}
 			}
 			if seen[key] {
 				continue
@@ -475,13 +492,18 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 			seen[key] = true
 			id := infoHash
 			if id == "" {
-				id = shortHash(magnet)
+				if magnet != "" {
+					id = shortHash(magnet)
+				} else {
+					id = shortHash(link)
+				}
 			}
 			out = append(out, ResolvedStream{
 				ID:         id,
 				Kind:       "torrent",
 				Title:      title,
 				Size:       size,
+				URL:        link,
 				InfoHash:   infoHash,
 				Magnet:     magnet,
 				Seeders:    seeders,
@@ -539,6 +561,15 @@ func parsePositiveInt64(raw string) int64 {
 		return 0
 	}
 	return n
+}
+
+func hasTorrentURLHint(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return isTorrentURL(s) || strings.Contains(lower, "torrent")
 }
 
 func isTorrentURL(raw string) bool {
@@ -795,22 +826,34 @@ func marshalTorznabRSS(items []ResolvedStream) ([]byte, error) {
 		if it.Episode != "" {
 			attrs = append(attrs, torznabAttribute{Name: "episode", Value: it.Episode})
 		}
-		if it.Seeders != nil {
-			attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(*it.Seeders)})
-		}
-
 		if it.Kind == "http" {
+			if it.Seeders != nil {
+				attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(*it.Seeders)})
+			}
 			link = "plugin://stremnab/get?id=" + url.QueryEscape(it.ID)
 			encType = "application/x-stremio-http"
 			guid = "stremnab-http-" + it.ID
 		} else {
-			link = it.Magnet
+			seedersVal := 1
+			if it.Seeders != nil && *it.Seeders > 0 {
+				seedersVal = *it.Seeders
+			}
+			attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(seedersVal)})
+			magnet := it.Magnet
+			if magnet == "" && it.InfoHash != "" {
+				magnet = buildMagnetURI(strings.ToLower(it.InfoHash), it.Title)
+			}
+			if magnet != "" {
+				link = magnet
+				attrs = append(attrs, torznabAttribute{Name: "magneturl", Value: magnet})
+			} else {
+				link = it.URL
+			}
 			encType = "application/x-bittorrent"
 			guid = "stremnab-bt-" + it.ID
 			if hexHashRe.MatchString(it.InfoHash) {
 				attrs = append(attrs, torznabAttribute{Name: "infohash", Value: strings.ToLower(it.InfoHash)})
 			}
-			attrs = append(attrs, torznabAttribute{Name: "magneturl", Value: it.Magnet})
 		}
 
 		doc.Channel.Items = append(doc.Channel.Items, torznabRSSItem{

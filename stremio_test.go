@@ -345,3 +345,100 @@ func TestStremnabBridgeMagnetLinkOnlyAndDefaultSeeders(t *testing.T) {
 		}
 	}
 }
+
+func TestStremnabBridgeTorrentOnlyManifestAndDotTorrentFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Stremnab</title>
+    <item>
+      <title>Movie.2024.1080p.BluRay.x264-GRP</title>
+      <link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Movie</link>
+      <enclosure url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Movie" length="5000000000" type="application/x-bittorrent"/>
+      <torznab:attr name="infohash" value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"/>
+      <torznab:attr name="seeders" value="15"/>
+      <torznab:attr name="category" value="2040"/>
+    </item>
+    <item>
+      <title>Movie.2024.720p.WEB-DL.torrent</title>
+      <link>https://tracker.example.local/download/12345.torrent</link>
+      <enclosure url="https://tracker.example.local/download/12345.torrent" length="2000000000" type="application/x-bittorrent"/>
+      <torznab:attr name="category" value="2000"/>
+    </item>
+    <item>
+      <title>Movie.2024.HashOnly</title>
+      <torznab:attr name="infohash" value="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/>
+      <torznab:attr name="seeders" value="0"/>
+    </item>
+  </channel>
+</rss>`))
+	}))
+	defer srv.Close()
+
+	bridge := NewStremnabBridge(BridgeConfig{
+		StremnabURL:    NormalizeServerURL(srv.URL),
+		EnableHTTP:     true,
+		EnableTorrents: true,
+		DataDir:        t.TempDir(),
+	}, srv.Client())
+
+	ans := bridge.HandleFeedCall(context.Background(), FeedCall{
+		Method: "GET",
+		Path:   "/api",
+		Query:  "t=movie&imdbid=tt1234567",
+	})
+	if ans.Status != http.StatusOK {
+		t.Fatalf("status = %d: %s", ans.Status, ans.Body)
+	}
+
+	var rss torznabRSSInDoc
+	if err := xml.Unmarshal(ans.Body, &rss); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, ans.Body)
+	}
+	if len(rss.Items) != 3 {
+		t.Fatalf("expected 3 torrent items, got %d\n%s", len(rss.Items), ans.Body)
+	}
+
+	attrMap := func(attrs []struct {
+		Name  string `xml:"name,attr"`
+		Value string `xml:"value,attr"`
+	}) map[string]string {
+		m := make(map[string]string, len(attrs))
+		for _, a := range attrs {
+			m[a.Name] = a.Value
+		}
+		return m
+	}
+
+	// 1. Magnet link item
+	m0 := attrMap(rss.Items[0].Attrs)
+	if rss.Items[0].Link == "" || rss.Items[0].Enclosure.URL == "" || rss.Items[0].Enclosure.Type != "application/x-bittorrent" {
+		t.Fatalf("item[0] bad link/enclosure: %+v", rss.Items[0])
+	}
+	if m0["infohash"] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || m0["seeders"] != "15" {
+		t.Fatalf("item[0] unexpected attrs: %+v", m0)
+	}
+
+	// 2. .torrent HTTP URL fallback
+	m1 := attrMap(rss.Items[1].Attrs)
+	if rss.Items[1].Link != "https://tracker.example.local/download/12345.torrent" ||
+		rss.Items[1].Enclosure.URL != "https://tracker.example.local/download/12345.torrent" ||
+		rss.Items[1].Enclosure.Type != "application/x-bittorrent" {
+		t.Fatalf("item[1] bad .torrent link/enclosure: %+v", rss.Items[1])
+	}
+	if m1["seeders"] != "1" {
+		t.Fatalf("item[1] expected default seeders=1, got %q", m1["seeders"])
+	}
+
+	// 3. InfoHash-only synthesized magnet
+	m2 := attrMap(rss.Items[2].Attrs)
+	if !strings.HasPrefix(rss.Items[2].Link, "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") ||
+		rss.Items[2].Enclosure.URL != rss.Items[2].Link {
+		t.Fatalf("item[2] expected synthesized magnet, got link=%q enc=%+v", rss.Items[2].Link, rss.Items[2].Enclosure)
+	}
+	if m2["infohash"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" || m2["seeders"] != "1" {
+		t.Fatalf("item[2] unexpected attrs: %+v", m2)
+	}
+}
