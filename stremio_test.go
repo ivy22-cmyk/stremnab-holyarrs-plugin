@@ -442,3 +442,100 @@ func TestStremnabBridgeTorrentOnlyManifestAndDotTorrentFallback(t *testing.T) {
 		t.Fatalf("item[2] unexpected attrs: %+v", m2)
 	}
 }
+
+func TestStremnabBridgeMixedHTTPAndMagnetStrictClassification(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Stremnab</title>
+    <item>
+      <title>HTTP.MKV.With.Torrent.In.Host</title>
+      <link>https://torrentio-debrid.example.local/resolve/stream/KEY/video.mkv</link>
+      <enclosure url="https://torrentio-debrid.example.local/resolve/stream/KEY/video.mkv" length="4000000000" type="application/x-bittorrent"/>
+      <torznab:attr name="infohash" value="cccccccccccccccccccccccccccccccccccccccc"/>
+    </item>
+    <item>
+      <title>HTTP.MP4.Stream</title>
+      <link>https://debrid.example.local/play/movie.mp4</link>
+      <enclosure url="https://debrid.example.local/play/movie.mp4" length="2000000000" type="video/mp4"/>
+    </item>
+    <item>
+      <title>HTTP.HLS.Stream</title>
+      <link>https://cdn.example.local/hls/master.m3u8</link>
+      <enclosure url="https://cdn.example.local/hls/master.m3u8" length="1000000000" type="application/vnd.apple.mpegurl"/>
+    </item>
+    <item>
+      <title>DotTorrent.With.MagnetFallback</title>
+      <link>https://tracker.example.local/dl/release.torrent</link>
+      <enclosure url="https://tracker.example.local/dl/release.torrent" length="3000000000" type="application/x-bittorrent"/>
+      <torznab:attr name="infohash" value="dddddddddddddddddddddddddddddddddddddddd"/>
+    </item>
+    <item>
+      <title>Direct.Magnet.Release</title>
+      <link>magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&amp;dn=Direct</link>
+      <enclosure url="magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&amp;dn=Direct" length="5000000000" type="application/x-bittorrent"/>
+    </item>
+  </channel>
+</rss>`))
+	}))
+	defer srv.Close()
+
+	bridge := NewStremnabBridge(BridgeConfig{
+		StremnabURL:    NormalizeServerURL(srv.URL),
+		EnableHTTP:     true,
+		EnableTorrents: true,
+		DataDir:        t.TempDir(),
+	}, srv.Client())
+
+	ans := bridge.HandleFeedCall(context.Background(), FeedCall{
+		Method: "GET",
+		Path:   "/api",
+		Query:  "t=movie&imdbid=tt7654321",
+	})
+	if ans.Status != http.StatusOK {
+		t.Fatalf("status = %d: %s", ans.Status, ans.Body)
+	}
+
+	var rss torznabRSSInDoc
+	if err := xml.Unmarshal(ans.Body, &rss); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, ans.Body)
+	}
+	if len(rss.Items) != 5 {
+		t.Fatalf("expected 5 items, got %d", len(rss.Items))
+	}
+
+	// First 3 items are HTTP streams and must NEVER get application/x-bittorrent
+	for i := 0; i < 3; i++ {
+		it := rss.Items[i]
+		if it.Enclosure.Type != "application/x-stremio-http" || !strings.HasPrefix(it.Link, "plugin://stremnab/get?id=") {
+			t.Fatalf("http item[%d] (%s) misclassified: link=%q enc=%+v", i, it.Title, it.Link, it.Enclosure)
+		}
+	}
+
+	// Items 3 and 4 are torrents; item 3 must prefer synthesized magnet over .torrent URL
+	for i := 3; i < 5; i++ {
+		it := rss.Items[i]
+		if it.Enclosure.Type != "application/x-bittorrent" || !strings.HasPrefix(it.Link, "magnet:?xt=urn:btih:") || it.Enclosure.URL != it.Link {
+			t.Fatalf("torrent item[%d] (%s) expected magnet link/enclosure, got link=%q enc=%+v", i, it.Title, it.Link, it.Enclosure)
+		}
+	}
+
+	// Verify downloader rejects magnet and .torrent links cleanly
+	dm, err := NewDownloadManager(FolderConfig{Downloads: t.TempDir()}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewDownloadManager: %v", err)
+	}
+	defer dm.Shutdown(0)
+
+	for _, bad := range []AddJob{
+		{Magnet: "magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+		{File: []byte(`{"url":"https://tracker.example.local/dl/release.torrent"}`)},
+	} {
+		_, err := dm.Add(context.Background(), bad)
+		if err == nil || !strings.Contains(err.Error(), "magnet/torrent links must be handled by a torrent downloader") {
+			t.Fatalf("expected magnet/torrent rejection error for %+v, got: %v", bad, err)
+		}
+	}
+}

@@ -453,12 +453,12 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 
 		lowerLink := strings.ToLower(link)
 		isHTTP := strings.HasPrefix(lowerLink, "http://") || strings.HasPrefix(lowerLink, "https://")
-		isTorrent := directMagnet != "" ||
-			magnetURL != "" ||
-			infoHash != "" ||
-			hasTorrentURLHint(encURL) ||
-			hasTorrentURLHint(itemLink) ||
-			(!isHTTP && strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent"))
+		hasMagnetLink := strings.HasPrefix(strings.ToLower(encURL), "magnet:") ||
+			strings.HasPrefix(strings.ToLower(itemLink), "magnet:")
+		hasDotTorrent := isTorrentURL(encURL) || isTorrentURL(itemLink)
+		isTorrent := hasMagnetLink ||
+			hasDotTorrent ||
+			(!isHTTP && (directMagnet != "" || infoHash != "" || strings.EqualFold(it.Enclosure.Type, "application/x-bittorrent")))
 
 		if isTorrent {
 			if !b.cfg.EnableTorrents {
@@ -468,7 +468,7 @@ func (b *StremnabBridge) queryBridge(ctx context.Context, bq bridgeQuery) ([]Res
 			if magnet == "" && infoHash != "" {
 				magnet = buildMagnetURI(strings.ToLower(infoHash), title)
 			}
-			if magnet == "" && !isHTTP {
+			if magnet == "" && !hasDotTorrent {
 				continue
 			}
 			if infoHash == "" && magnet != "" {
@@ -561,15 +561,6 @@ func parsePositiveInt64(raw string) int64 {
 		return 0
 	}
 	return n
-}
-
-func hasTorrentURLHint(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return false
-	}
-	lower := strings.ToLower(s)
-	return isTorrentURL(s) || strings.Contains(lower, "torrent")
 }
 
 func isTorrentURL(raw string) bool {
@@ -840,14 +831,18 @@ func marshalTorznabRSS(items []ResolvedStream) ([]byte, error) {
 			}
 			attrs = append(attrs, torznabAttribute{Name: "seeders", Value: strconv.Itoa(seedersVal)})
 			magnet := it.Magnet
-			if magnet == "" && it.InfoHash != "" {
-				magnet = buildMagnetURI(strings.ToLower(it.InfoHash), it.Title)
+			if magnet == "" {
+				if normHash, ok := normalizeInfoHash(it.InfoHash); ok {
+					magnet = buildMagnetURI(strings.ToLower(normHash), it.Title)
+				}
 			}
 			if magnet != "" {
 				link = magnet
 				attrs = append(attrs, torznabAttribute{Name: "magneturl", Value: magnet})
-			} else {
+			} else if isTorrentURL(it.URL) {
 				link = it.URL
+			} else {
+				continue
 			}
 			encType = "application/x-bittorrent"
 			guid = "stremnab-bt-" + it.ID

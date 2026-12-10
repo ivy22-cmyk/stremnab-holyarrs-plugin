@@ -425,13 +425,30 @@ func (dm *DownloadManager) Add(ctx context.Context, req AddJob) (string, error) 
 	return id, nil
 }
 
+func isMagnetOrTorrentRef(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(s), "magnet:") || isTorrentURL(s)
+}
+
 func decodeStreamPayload(req AddJob) (StreamPayload, error) {
+	if isMagnetOrTorrentRef(req.Magnet) {
+		return StreamPayload{}, errors.New("magnet/torrent links must be handled by a torrent downloader")
+	}
 	if len(req.File) > 0 {
 		var sp StreamPayload
 		if err := json.Unmarshal(req.File, &sp); err == nil && strings.TrimSpace(sp.URL) != "" {
+			if isMagnetOrTorrentRef(sp.URL) {
+				return StreamPayload{}, errors.New("magnet/torrent links must be handled by a torrent downloader")
+			}
 			return sp, nil
 		}
 		raw := strings.TrimSpace(string(req.File))
+		if isMagnetOrTorrentRef(raw) {
+			return StreamPayload{}, errors.New("magnet/torrent links must be handled by a torrent downloader")
+		}
 		if strings.HasPrefix(strings.ToLower(raw), "http://") || strings.HasPrefix(strings.ToLower(raw), "https://") {
 			return StreamPayload{URL: raw, Title: req.Name}, nil
 		}
