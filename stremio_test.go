@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNormalizeServerURL(t *testing.T) {
@@ -537,5 +541,143 @@ func TestStremnabBridgeMixedHTTPAndMagnetStrictClassification(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "magnet/torrent links must be handled by a torrent downloader") {
 			t.Fatalf("expected magnet/torrent rejection error for %+v, got: %v", bad, err)
 		}
+	}
+}
+
+func TestDownloadManagerMultiHopRedirectsAndDedup(t *testing.T) {
+	var fullDownloads int32
+	payloadBytes := []byte("0123456789abcdef0123456789abcdef")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") == "" || r.Header.Get("Accept") == "" {
+			t.Errorf("missing User-Agent or Accept on %s %s", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/hop1", http.StatusFound) // 302
+		case "/hop1":
+			http.Redirect(w, r, "/final/Video.2026.1080p.mkv", http.StatusTemporaryRedirect) // 307
+		case "/final/Video.2026.1080p.mkv":
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed) // force Range GET fallback
+				return
+			}
+			if r.Header.Get("Range") == "bytes=0-0" {
+				w.Header().Set("Content-Type", "video/x-matroska")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payloadBytes[:1])
+				return
+			}
+			atomic.AddInt32(&fullDownloads, 1)
+			time.Sleep(40 * time.Millisecond)
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payloadBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dlDir := t.TempDir()
+	dm, err := NewDownloadManager(FolderConfig{Downloads: dlDir}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewDownloadManager: %v", err)
+	}
+	defer dm.Shutdown(time.Second)
+
+	rawPayload, _ := json.Marshal(StreamPayload{
+		ID:    "stream-dedup-1",
+		URL:   srv.URL + "/start",
+		Title: "Video.2026.1080p.mkv",
+		Size:  int64(len(payloadBytes)),
+	})
+
+	const callers = 5
+	ids := make([]string, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id, err := dm.Add(context.Background(), AddJob{
+				Name: "Video.2026.1080p.mkv",
+				File: rawPayload,
+			})
+			if err != nil {
+				t.Errorf("Add[%d] error: %v", idx, err)
+				return
+			}
+			ids[idx] = id
+		}(i)
+	}
+	wg.Wait()
+
+	for i := 1; i < callers; i++ {
+		if ids[i] != ids[0] || ids[0] == "" {
+			t.Fatalf("expected all concurrent Adds to return same job ID, got %v", ids)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		job, ok := dm.Get(ids[0])
+		if ok && job.State == "finished" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	job, ok := dm.Get(ids[0])
+	if !ok || job.State != "finished" {
+		t.Fatalf("expected finished job, got %+v (ok=%v)", job, ok)
+	}
+	if got := atomic.LoadInt32(&fullDownloads); got != 1 {
+		t.Fatalf("expected exactly 1 full download, got %d", got)
+	}
+}
+
+func TestDownloadManagerRejectsHTMLBeforeCreatingFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html><body>Error page</body></html>"))
+	}))
+	defer srv.Close()
+
+	dlDir := t.TempDir()
+	dm, err := NewDownloadManager(FolderConfig{Downloads: dlDir}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewDownloadManager: %v", err)
+	}
+	defer dm.Shutdown(time.Second)
+
+	rawPayload, _ := json.Marshal(StreamPayload{
+		ID:    "stream-html-1",
+		URL:   srv.URL + "/broken",
+		Title: "Broken.Stream.mkv",
+	})
+	id, err := dm.Add(context.Background(), AddJob{Name: "Broken.Stream.mkv", File: rawPayload})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		job, ok := dm.Get(id)
+		if ok && job.State == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	job, _ := dm.Get(id)
+	if job.State != "failed" || !strings.Contains(job.Detail, "HTML") {
+		t.Fatalf("expected HTML rejection error, got %+v", job)
+	}
+	entries, err := os.ReadDir(dlDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no files created in download dir, found %d", len(entries))
 	}
 }

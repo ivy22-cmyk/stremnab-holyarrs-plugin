@@ -222,9 +222,14 @@ func newStreamingHTTPClient() *http.Client {
 			if scheme != "http" && scheme != "https" {
 				return fmt.Errorf("unsupported redirect scheme %q", req.URL.Scheme)
 			}
-			// Preserve User-Agent across redirects; Go stdlib strips Authorization/Cookie on host changes.
-			if len(via) > 0 && req.Header.Get("User-Agent") == "" {
-				req.Header.Set("User-Agent", via[0].Header.Get("User-Agent"))
+			// Preserve User-Agent and Accept across redirects; Go stdlib strips Authorization/Cookie on host changes.
+			if len(via) > 0 {
+				if req.Header.Get("User-Agent") == "" && via[0].Header.Get("User-Agent") != "" {
+					req.Header.Set("User-Agent", via[0].Header.Get("User-Agent"))
+				}
+				if req.Header.Get("Accept") == "" && via[0].Header.Get("Accept") != "" {
+					req.Header.Set("Accept", via[0].Header.Get("Accept"))
+				}
 			}
 			return nil
 		},
@@ -373,6 +378,24 @@ func (dm *DownloadManager) Add(ctx context.Context, req AddJob) (string, error) 
 		return "", errors.New("stream URL must be http or https")
 	}
 
+	normID := strings.TrimSpace(sp.ID)
+	normURL := strings.TrimSpace(sp.URL)
+
+	dm.mu.Lock()
+	for _, existing := range dm.jobs {
+		st := existing.Job.State
+		if st != "queued" && st != "downloading" && st != "paused" {
+			continue
+		}
+		if (normID != "" && strings.TrimSpace(existing.Payload.ID) == normID) ||
+			(normURL != "" && strings.TrimSpace(existing.Payload.URL) == normURL) {
+			existingID := existing.Job.ID
+			dm.mu.Unlock()
+			log.Printf("downloader: deduplicated active job %s for stream id=%q url=%q", existingID, normID, normURL)
+			return existingID, nil
+		}
+	}
+
 	id := newJobID()
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -394,6 +417,7 @@ func (dm *DownloadManager) Add(ctx context.Context, req AddJob) (string, error) 
 
 	targetDir := dm.folders.ForJob(req.Category, sp.MediaType)
 	if targetDir == "" {
+		dm.mu.Unlock()
 		return "", errors.New("no writable download directory available")
 	}
 
@@ -412,7 +436,6 @@ func (dm *DownloadManager) Add(ctx context.Context, req AddJob) (string, error) 
 		TargetDir: targetDir,
 	}
 
-	dm.mu.Lock()
 	dm.jobs[id] = rec
 	dm.saveJobsLocked()
 	dm.mu.Unlock()
@@ -674,6 +697,15 @@ func (dm *DownloadManager) runDownload(ctx context.Context, id string) {
 		}
 	}
 
+	resolvedURL, err := dm.resolveFinalStreamURL(ctx, payload)
+	if err != nil {
+		dm.handleTransferError(ctx, id, existingPart, err)
+		return
+	}
+	if resolvedURL != "" {
+		payload.URL = resolvedURL
+	}
+
 	resp, err := dm.openStream(ctx, payload, resumeOffset)
 	if err != nil {
 		dm.handleTransferError(ctx, id, existingPart, err)
@@ -842,12 +874,63 @@ func (dm *DownloadManager) runDownload(ctx context.Context, id string) {
 	log.Printf("downloader: completed %s (%s)", finalName, formatBytes(written))
 }
 
+func (dm *DownloadManager) resolveFinalStreamURL(ctx context.Context, payload StreamPayload) (string, error) {
+	doProbe := func(method string, withRange bool) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, payload.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
+		req.Header.Set("Accept", "*/*")
+		for k, v := range payload.Headers {
+			if k != "" && v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		if withRange {
+			req.Header.Set("Range", "bytes=0-0")
+		}
+		return dm.httpClient.Do(req)
+	}
+
+	resp, err := doProbe(http.MethodHead, false)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		resp.Body.Close()
+		resp, err = doProbe(http.MethodGet, true)
+		if err != nil {
+			return "", err
+		}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/html") {
+		return "", errors.New("upstream returned HTML error page instead of media stream")
+	}
+
+	finalURL := payload.URL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if finalURL != payload.URL {
+		log.Printf("downloader: resolved %s -> %s", payload.URL, finalURL)
+	}
+	return finalURL, nil
+}
+
 func (dm *DownloadManager) openStream(ctx context.Context, payload StreamPayload, offset int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, payload.URL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
+	req.Header.Set("Accept", "*/*")
 	for k, v := range payload.Headers {
 		if k != "" && v != "" {
 			req.Header.Set(k, v)
@@ -868,6 +951,7 @@ func (dm *DownloadManager) openStream(ctx context.Context, payload StreamPayload
 			return nil, err
 		}
 		req2.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
+		req2.Header.Set("Accept", "*/*")
 		resp, err = dm.httpClient.Do(req2)
 		if err != nil {
 			return nil, err
@@ -876,6 +960,11 @@ func (dm *DownloadManager) openStream(ctx context.Context, payload StreamPayload
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		resp.Body.Close()
 		return nil, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/html") {
+		resp.Body.Close()
+		return nil, errors.New("upstream returned HTML error page instead of media stream")
 	}
 	return resp, nil
 }
