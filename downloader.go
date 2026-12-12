@@ -133,14 +133,107 @@ type DownloadManager struct {
 	jobsFP       string
 	httpClient   *http.Client
 	sem          chan struct{}
-	bridgeURL    string
-	bridgeAPIKey string
+	bridgeURL      string
+	bridgeAPIKey   string
+	cleanupStaging bool
+	stagingMaxAge  time.Duration
 
 	mu       sync.Mutex
 	jobs     map[string]*jobRecord
 	cancel   map[string]context.CancelFunc
 	onChange func()
 	wg       sync.WaitGroup
+}
+
+// SetCleanupStaging enables or disables automatic removal of finished staging files.
+func (dm *DownloadManager) SetCleanupStaging(enabled bool) {
+	dm.mu.Lock()
+	dm.cleanupStaging = enabled
+	if dm.stagingMaxAge <= 0 {
+		dm.stagingMaxAge = 30 * time.Minute
+	}
+	dm.mu.Unlock()
+}
+
+// StartStagingCleaner periodically removes finished staging files after the grace period.
+func (dm *DownloadManager) StartStagingCleaner(ctx context.Context) {
+	dm.CleanupFinishedStaging(time.Now())
+	dm.wg.Add(1)
+	go func() {
+		defer dm.wg.Done()
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				dm.CleanupFinishedStaging(now)
+			}
+		}
+	}()
+}
+
+// CleanupFinishedStaging removes finished files from staging once they are past the grace window.
+func (dm *DownloadManager) CleanupFinishedStaging(now time.Time) int {
+	dm.mu.Lock()
+	enabled := dm.cleanupStaging
+	maxAge := dm.stagingMaxAge
+	if maxAge <= 0 {
+		maxAge = 30 * time.Minute
+	}
+	if !enabled {
+		dm.mu.Unlock()
+		return 0
+	}
+
+	type candidate struct {
+		id   string
+		path string
+		age  time.Duration
+	}
+	var toRemove []candidate
+	for id, rec := range dm.jobs {
+		if rec.Job.State != "finished" || rec.Job.DoneAt <= 0 || rec.Job.ContentPath == "" {
+			continue
+		}
+		age := now.Sub(time.Unix(rec.Job.DoneAt, 0))
+		if age < maxAge {
+			continue
+		}
+		if dm.isPathInsideStagingLocked(rec.Job.ContentPath) {
+			toRemove = append(toRemove, candidate{id: id, path: rec.Job.ContentPath, age: age})
+		}
+	}
+	dm.mu.Unlock()
+
+	removed := 0
+	for _, c := range toRemove {
+		if err := os.Remove(c.path); err == nil || errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				removed++
+				log.Printf("downloader: cleaned up staged file %s (finished %s ago)", filepath.Base(c.path), c.age.Truncate(time.Second))
+			}
+			dm.mu.Lock()
+			if rec, ok := dm.jobs[c.id]; ok && rec.Job.ContentPath == c.path {
+				rec.Job.ContentPath = ""
+				dm.saveJobsLocked()
+			}
+			dm.mu.Unlock()
+		}
+	}
+	return removed
+}
+
+func (dm *DownloadManager) isPathInsideStagingLocked(p string) bool {
+	clean := filepath.Clean(p)
+	for _, dir := range dm.folders.AllDirs() {
+		base := filepath.Clean(dir)
+		if rel, err := filepath.Rel(base, clean); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			return true
+		}
+	}
+	return false
 }
 
 // SetBridgeProxy configures the self-hosted Stremnab server as a stream proxy

@@ -697,3 +697,47 @@ func TestStripReleaseSitePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadManagerCleanupStaging(t *testing.T) {
+	dlDir := t.TempDir()
+	dm, err := NewDownloadManager(FolderConfig{Downloads: dlDir}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewDownloadManager: %v", err)
+	}
+	defer dm.Shutdown(0)
+
+	staged := dlDir + string(os.PathSeparator) + "Finished.Episode.mkv"
+	if err := os.WriteFile(staged, []byte("video"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	dm.mu.Lock()
+	dm.jobs["done-1"] = &jobRecord{
+		Job: DownloadJob{
+			ID:          "done-1",
+			Name:        "Finished.Episode.mkv",
+			ContentPath: staged,
+			State:       "finished",
+			DoneAt:      time.Now().Add(-45 * time.Minute).Unix(),
+		},
+	}
+	dm.mu.Unlock()
+
+	// Disabled: file must remain
+	dm.SetCleanupStaging(false)
+	if n := dm.CleanupFinishedStaging(time.Now()); n != 0 {
+		t.Fatalf("expected 0 removed when disabled, got %d", n)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("expected staged file to remain when disabled: %v", err)
+	}
+
+	// Enabled: file past 30m grace window is removed
+	dm.SetCleanupStaging(true)
+	if n := dm.CleanupFinishedStaging(time.Now()); n != 1 {
+		t.Fatalf("expected 1 removed when enabled, got %d", n)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected staged file to be removed, stat err=%v", err)
+	}
+}

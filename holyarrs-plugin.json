@@ -1,7 +1,7 @@
 {
   "id": "stremnab",
   "name": "Stremnab (Stremio & Debrid)",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "author": "ivy22-cmyk",
   "developers": [
     "ivy22-cmyk"
@@ -62,6 +62,13 @@
       "type": "toggle",
       "default": true,
       "help": "Emit torrent and magnet releases for HolyArrs's configured torrent downloader."
+    },
+    {
+      "key": "cleanup_imported_staging",
+      "label": "Clean up imported staging files",
+      "type": "toggle",
+      "default": true,
+      "help": "Remove finished files from the plugin staging folder 30 minutes after completion so HolyArrs library imports do not leave duplicate files behind."
     }
   ]
 }

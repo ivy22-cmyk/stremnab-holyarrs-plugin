@@ -62,6 +62,7 @@ type PluginSettings struct {
 	StremnabAPIKey string
 	EnableHTTP     bool
 	EnableTorrents bool
+	CleanupStaging bool
 }
 
 func loadSettings() PluginSettings {
@@ -80,6 +81,7 @@ func loadSettings() PluginSettings {
 		StremnabAPIKey: strings.TrimSpace(os.Getenv("HOLYARRS_PLUGIN_SETTING_STREMNAB_API_KEY")),
 		EnableHTTP:     parseToggleEnv("HOLYARRS_PLUGIN_SETTING_ENABLE_HTTP", true),
 		EnableTorrents: parseToggleEnv("HOLYARRS_PLUGIN_SETTING_ENABLE_TORRENTS", true),
+		CleanupStaging: parseToggleEnv("HOLYARRS_PLUGIN_SETTING_CLEANUP_IMPORTED_STAGING", true),
 	}
 }
 
@@ -332,8 +334,12 @@ func main() {
 			dm, err = NewDownloadManager(cfg.Folders, cfg.DataDir, nil)
 			if err != nil {
 				log.Printf("warning: failed to initialize downloader: %v", err)
-			} else if cfg.StremnabURL != "" {
-				dm.SetBridgeProxy(cfg.StremnabURL, cfg.StremnabAPIKey)
+			} else {
+				if cfg.StremnabURL != "" {
+					dm.SetBridgeProxy(cfg.StremnabURL, cfg.StremnabAPIKey)
+				}
+				dm.SetCleanupStaging(cfg.CleanupStaging)
+				dm.StartStagingCleaner(ctx)
 			}
 		}
 	}
