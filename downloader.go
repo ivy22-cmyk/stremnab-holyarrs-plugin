@@ -1129,7 +1129,9 @@ func (dm *DownloadManager) updateProgress(id, filename string, written, total, s
 			log.Printf("downloader: %s %s at %s/s", filename, formatBytes(written), formatBytes(speed))
 		}
 	}
-	if fn != nil {
+	if persist {
+		dm.notifyChange()
+	} else if fn != nil {
 		fn()
 	}
 }
