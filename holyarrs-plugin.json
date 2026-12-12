@@ -1,7 +1,7 @@
 {
   "id": "stremnab",
   "name": "Stremnab (Stremio & Debrid)",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "author": "ivy22-cmyk",
   "developers": [
     "ivy22-cmyk"
@@ -68,7 +68,24 @@
       "label": "Clean up imported staging files",
       "type": "toggle",
       "default": true,
-      "help": "Remove finished files from the plugin staging folder 30 minutes after completion so HolyArrs library imports do not leave duplicate files behind."
+      "help": "Remove finished files from the plugin staging folder after the configured delay so HolyArrs library imports do not leave duplicate files behind."
+    },
+    {
+      "key": "cleanup_staging_minutes",
+      "label": "Staging cleanup delay (minutes)",
+      "type": "select",
+      "options": [
+        "5",
+        "10",
+        "15",
+        "20",
+        "25",
+        "30",
+        "45",
+        "60"
+      ],
+      "default": "10",
+      "help": "Minutes to wait after a download finishes before removing it from the staging folder (steps of 5, default 10)."
     }
   ]
 }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -60,9 +61,10 @@ type PluginSettings struct {
 	Folders        FolderConfig
 	StremnabURL    string
 	StremnabAPIKey string
-	EnableHTTP     bool
-	EnableTorrents bool
-	CleanupStaging bool
+	EnableHTTP            bool
+	EnableTorrents        bool
+	CleanupStaging        bool
+	CleanupStagingMinutes int
 }
 
 func loadSettings() PluginSettings {
@@ -79,10 +81,24 @@ func loadSettings() PluginSettings {
 		Folders:        folders,
 		StremnabURL:    NormalizeServerURL(os.Getenv("HOLYARRS_PLUGIN_SETTING_STREMNAB_URL")),
 		StremnabAPIKey: strings.TrimSpace(os.Getenv("HOLYARRS_PLUGIN_SETTING_STREMNAB_API_KEY")),
-		EnableHTTP:     parseToggleEnv("HOLYARRS_PLUGIN_SETTING_ENABLE_HTTP", true),
-		EnableTorrents: parseToggleEnv("HOLYARRS_PLUGIN_SETTING_ENABLE_TORRENTS", true),
-		CleanupStaging: parseToggleEnv("HOLYARRS_PLUGIN_SETTING_CLEANUP_IMPORTED_STAGING", true),
+		EnableHTTP:            parseToggleEnv("HOLYARRS_PLUGIN_SETTING_ENABLE_HTTP", true),
+		EnableTorrents:        parseToggleEnv("HOLYARRS_PLUGIN_SETTING_ENABLE_TORRENTS", true),
+		CleanupStaging:        parseToggleEnv("HOLYARRS_PLUGIN_SETTING_CLEANUP_IMPORTED_STAGING", true),
+		CleanupStagingMinutes: parseMinutesEnv("HOLYARRS_PLUGIN_SETTING_CLEANUP_STAGING_MINUTES", 10),
 	}
+}
+
+func parseMinutesEnv(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 5 {
+		return fallback
+	}
+	// Snap to steps of 5 minutes (minimum 5).
+	return ((n + 2) / 5) * 5
 }
 
 func parseToggleEnv(key string, fallback bool) bool {
@@ -338,7 +354,7 @@ func main() {
 				if cfg.StremnabURL != "" {
 					dm.SetBridgeProxy(cfg.StremnabURL, cfg.StremnabAPIKey)
 				}
-				dm.SetCleanupStaging(cfg.CleanupStaging)
+				dm.SetCleanupStaging(cfg.CleanupStaging, time.Duration(cfg.CleanupStagingMinutes)*time.Minute)
 				dm.StartStagingCleaner(ctx)
 			}
 		}

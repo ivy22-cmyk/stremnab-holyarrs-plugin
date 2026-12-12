@@ -724,7 +724,7 @@ func TestDownloadManagerCleanupStaging(t *testing.T) {
 	dm.mu.Unlock()
 
 	// Disabled: file must remain
-	dm.SetCleanupStaging(false)
+	dm.SetCleanupStaging(false, 10*time.Minute)
 	if n := dm.CleanupFinishedStaging(time.Now()); n != 0 {
 		t.Fatalf("expected 0 removed when disabled, got %d", n)
 	}
@@ -732,8 +732,14 @@ func TestDownloadManagerCleanupStaging(t *testing.T) {
 		t.Fatalf("expected staged file to remain when disabled: %v", err)
 	}
 
-	// Enabled: file past 30m grace window is removed
-	dm.SetCleanupStaging(true)
+	// Enabled with 60m delay: 45m old file must remain
+	dm.SetCleanupStaging(true, 60*time.Minute)
+	if n := dm.CleanupFinishedStaging(time.Now()); n != 0 {
+		t.Fatalf("expected 0 removed before 60m delay, got %d", n)
+	}
+
+	// Enabled with default 10m delay: 45m old file is removed
+	dm.SetCleanupStaging(true, 10*time.Minute)
 	if n := dm.CleanupFinishedStaging(time.Now()); n != 1 {
 		t.Fatalf("expected 1 removed when enabled, got %d", n)
 	}

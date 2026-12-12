@@ -145,13 +145,15 @@ type DownloadManager struct {
 	wg       sync.WaitGroup
 }
 
-// SetCleanupStaging enables or disables automatic removal of finished staging files.
-func (dm *DownloadManager) SetCleanupStaging(enabled bool) {
+// SetCleanupStaging enables or disables automatic removal of finished staging files
+// after maxAge (defaults to 10 minutes when <= 0).
+func (dm *DownloadManager) SetCleanupStaging(enabled bool, maxAge time.Duration) {
 	dm.mu.Lock()
 	dm.cleanupStaging = enabled
-	if dm.stagingMaxAge <= 0 {
-		dm.stagingMaxAge = 30 * time.Minute
+	if maxAge <= 0 {
+		maxAge = 10 * time.Minute
 	}
+	dm.stagingMaxAge = maxAge
 	dm.mu.Unlock()
 }
 
@@ -180,7 +182,7 @@ func (dm *DownloadManager) CleanupFinishedStaging(now time.Time) int {
 	enabled := dm.cleanupStaging
 	maxAge := dm.stagingMaxAge
 	if maxAge <= 0 {
-		maxAge = 30 * time.Minute
+		maxAge = 10 * time.Minute
 	}
 	if !enabled {
 		dm.mu.Unlock()
