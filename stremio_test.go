@@ -681,3 +681,19 @@ func TestDownloadManagerRejectsHTMLBeforeCreatingFile(t *testing.T) {
 		t.Fatalf("expected no files created in download dir, found %d", len(entries))
 	}
 }
+
+func TestStripReleaseSitePrefix(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"(Movies4u.Foo).Koffee.With.Karan.S09E02.720p.mkv", "Koffee.With.Karan.S09E02.720p.mkv"},
+		{"Movies4u.Foo.Koffee.With.Karan.S09E02.720p.mkv", "Koffee.With.Karan.S09E02.720p.mkv"},
+		{"Mr.Robot.S01E01.1080p.mkv", "Mr.Robot.S01E01.1080p.mkv"},
+	}
+	for _, tc := range cases {
+		if got := stripReleaseSitePrefix(tc.in); got != tc.want {
+			t.Fatalf("stripReleaseSitePrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

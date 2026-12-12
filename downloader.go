@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -149,6 +150,7 @@ func (dm *DownloadManager) SetBridgeProxy(stremnabURL, apiKey string) {
 	dm.bridgeURL = strings.TrimRight(strings.TrimSpace(stremnabURL), "/")
 	dm.bridgeAPIKey = strings.TrimSpace(apiKey)
 	dm.mu.Unlock()
+	dm.notifyChange()
 }
 
 // SetOnChange registers a callback invoked whenever jobs are added, updated, or removed.
@@ -161,10 +163,44 @@ func (dm *DownloadManager) SetOnChange(fn func()) {
 func (dm *DownloadManager) notifyChange() {
 	dm.mu.Lock()
 	fn := dm.onChange
+	bURL := dm.bridgeURL
+	bKey := dm.bridgeAPIKey
+	var jobs []DownloadJob
+	if bURL != "" {
+		jobs = make([]DownloadJob, 0, len(dm.jobs))
+		for _, rec := range dm.jobs {
+			jobs = append(jobs, cloneJob(rec.Job))
+		}
+	}
 	dm.mu.Unlock()
 	if fn != nil {
 		fn()
 	}
+	if bURL != "" && jobs != nil {
+		go dm.pushJobsToBridge(bURL, bKey, jobs)
+	}
+}
+
+func (dm *DownloadManager) pushJobsToBridge(bURL, bKey string, jobs []DownloadJob) {
+	raw, err := json.Marshal(jobs)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, bURL+"/sabnzbd/jobs", bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bKey != "" {
+		req.Header.Set("X-API-Key", bKey)
+	}
+	resp, err := dm.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
 }
 
 // Snapshot returns copies of all tracked job records sorted active-first, then newest-first.
@@ -1173,13 +1209,27 @@ func (dm *DownloadManager) uniqueTargetPath(targetDir, jobID, filename string) s
 	return filepath.Join(targetDir, fmt.Sprintf("%s-%s%s", stem, suffix, ext))
 }
 
+var sitePrefixRe = regexp.MustCompile(`(?i)^(?:\([^)]+\)|[a-z0-9-]+\.(?:foo|ag|ms|cc|pw|lol|fun|org|net|com|in|io|me|tv|ws|to|xyz|site|club|vip|live|pro|ink|art|top|icu|one|mov))[._-]+`)
+
+func stripReleaseSitePrefix(fn string) string {
+	cleaned := strings.TrimSpace(fn)
+	for i := 0; i < 2; i++ {
+		next := sitePrefixRe.ReplaceAllString(cleaned, "")
+		if next == cleaned || next == "" {
+			break
+		}
+		cleaned = next
+	}
+	return cleaned
+}
+
 // resolveFinalFilename extracts a safe media filename from Content-Disposition,
 // the final redirected URL path, or the stream's hint/title metadata.
 func resolveFinalFilename(resp *http.Response, payload StreamPayload, fallbackName, jobID string) string {
 	if resp != nil {
 		if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 			if _, params, err := mime.ParseMediaType(cd); err == nil {
-				if fn := sanitizeFilename(params["filename"]); fn != "" {
+				if fn := sanitizeFilename(stripReleaseSitePrefix(params["filename"])); fn != "" {
 					return ensureMediaExt(fn, resp.Header.Get("Content-Type"))
 				}
 			}
@@ -1189,7 +1239,7 @@ func resolveFinalFilename(resp *http.Response, payload StreamPayload, fallbackNa
 			if unescaped, err := url.PathUnescape(rawBase); err == nil {
 				rawBase = unescaped
 			}
-			if fn := sanitizeFilename(rawBase); fn != "" && !genericPath[strings.ToLower(fn)] {
+			if fn := sanitizeFilename(stripReleaseSitePrefix(rawBase)); fn != "" && !genericPath[strings.ToLower(fn)] {
 				if videoExtRe.MatchString(fn) || strings.Contains(fn, ".") {
 					return ensureMediaExt(fn, resp.Header.Get("Content-Type"))
 				}
