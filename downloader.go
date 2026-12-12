@@ -127,17 +127,28 @@ func (fc FolderConfig) ForJob(_, _ string) string {
 
 // DownloadManager manages direct HTTP/Debrid downloads for HolyArrs's downloader hook.
 type DownloadManager struct {
-	folders    FolderConfig
-	dataDir    string
-	jobsFP     string
-	httpClient *http.Client
-	sem        chan struct{}
+	folders      FolderConfig
+	dataDir      string
+	jobsFP       string
+	httpClient   *http.Client
+	sem          chan struct{}
+	bridgeURL    string
+	bridgeAPIKey string
 
 	mu       sync.Mutex
 	jobs     map[string]*jobRecord
 	cancel   map[string]context.CancelFunc
 	onChange func()
 	wg       sync.WaitGroup
+}
+
+// SetBridgeProxy configures the self-hosted Stremnab server as a stream proxy
+// so external CDN domains work inside HolyArrs's outbound host sandbox.
+func (dm *DownloadManager) SetBridgeProxy(stremnabURL, apiKey string) {
+	dm.mu.Lock()
+	dm.bridgeURL = strings.TrimRight(strings.TrimSpace(stremnabURL), "/")
+	dm.bridgeAPIKey = strings.TrimSpace(apiKey)
+	dm.mu.Unlock()
 }
 
 // SetOnChange registers a callback invoked whenever jobs are added, updated, or removed.
@@ -874,14 +885,48 @@ func (dm *DownloadManager) runDownload(ctx context.Context, id string) {
 	log.Printf("downloader: completed %s (%s)", finalName, formatBytes(written))
 }
 
+func (dm *DownloadManager) proxyTargetURL(target string) (string, string, bool) {
+	dm.mu.Lock()
+	bURL := dm.bridgeURL
+	bKey := dm.bridgeAPIKey
+	dm.mu.Unlock()
+	if bURL == "" || strings.HasPrefix(target, bURL+"/") {
+		return target, "", false
+	}
+	return bURL + "/proxy?url=" + url.QueryEscape(target), bKey, true
+}
+
+func validateMediaContentType(ct string) error {
+	lower := strings.ToLower(strings.TrimSpace(ct))
+	if strings.HasPrefix(lower, "text/html") {
+		return errors.New("upstream returned HTML error page instead of media stream")
+	}
+	if strings.HasPrefix(lower, "application/vnd.apple.mpegurl") || strings.HasPrefix(lower, "application/x-mpegurl") {
+		return errors.New("HLS (.m3u8) playlists are not supported for direct download")
+	}
+	return nil
+}
+
+func formatUpstreamHTTPError(resp *http.Response) error {
+	snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+	snippet := strings.TrimSpace(string(snippetBytes))
+	if snippet != "" && !strings.HasPrefix(strings.ToLower(snippet), "<!doctype") && !strings.HasPrefix(strings.ToLower(snippet), "<html") {
+		return fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, snippet)
+	}
+	return fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+}
+
 func (dm *DownloadManager) resolveFinalStreamURL(ctx context.Context, payload StreamPayload) (string, error) {
-	doProbe := func(method string, withRange bool) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, method, payload.URL, nil)
+	doProbe := func(targetURL, apiKey, method string, withRange bool) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
 		req.Header.Set("Accept", "*/*")
+		if apiKey != "" {
+			req.Header.Set("X-API-Key", apiKey)
+		}
 		for k, v := range payload.Headers {
 			if k != "" && v != "" {
 				req.Header.Set(k, v)
@@ -893,13 +938,29 @@ func (dm *DownloadManager) resolveFinalStreamURL(ctx context.Context, payload St
 		return dm.httpClient.Do(req)
 	}
 
-	resp, err := doProbe(http.MethodHead, false)
+	probeURL, apiKey, proxied := dm.proxyTargetURL(payload.URL)
+	resp, err := doProbe(probeURL, apiKey, http.MethodHead, false)
 	if err != nil {
 		return "", err
 	}
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+	if proxied && resp.StatusCode == http.StatusNotFound {
 		resp.Body.Close()
-		resp, err = doProbe(http.MethodGet, true)
+		proxied = false
+		probeURL = payload.URL
+		apiKey = ""
+		resp, err = doProbe(probeURL, apiKey, http.MethodHead, false)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	needRangeFallback := resp.StatusCode == http.StatusForbidden ||
+		resp.StatusCode == http.StatusMethodNotAllowed ||
+		resp.StatusCode == http.StatusNotImplemented ||
+		(resp.StatusCode >= 200 && resp.StatusCode <= 299 && strings.TrimSpace(resp.Header.Get("Content-Type")) == "")
+	if needRangeFallback {
+		resp.Body.Close()
+		resp, err = doProbe(probeURL, apiKey, http.MethodGet, true)
 		if err != nil {
 			return "", err
 		}
@@ -907,15 +968,14 @@ func (dm *DownloadManager) resolveFinalStreamURL(ctx context.Context, payload St
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+		return "", formatUpstreamHTTPError(resp)
 	}
-	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "text/html") {
-		return "", errors.New("upstream returned HTML error page instead of media stream")
+	if err := validateMediaContentType(resp.Header.Get("Content-Type")); err != nil {
+		return "", err
 	}
 
-	finalURL := payload.URL
-	if resp.Request != nil && resp.Request.URL != nil {
+	finalURL := probeURL
+	if !proxied && resp.Request != nil && resp.Request.URL != nil {
 		finalURL = resp.Request.URL.String()
 	}
 	if finalURL != payload.URL {
@@ -925,46 +985,58 @@ func (dm *DownloadManager) resolveFinalStreamURL(ctx context.Context, payload St
 }
 
 func (dm *DownloadManager) openStream(ctx context.Context, payload StreamPayload, offset int64) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, payload.URL, nil)
+	dm.mu.Lock()
+	bURL := dm.bridgeURL
+	bKey := dm.bridgeAPIKey
+	dm.mu.Unlock()
+
+	buildReq := func(reqOffset int64) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, payload.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
+		req.Header.Set("Accept", "*/*")
+		if bURL != "" && bKey != "" && strings.HasPrefix(payload.URL, bURL+"/") {
+			req.Header.Set("X-API-Key", bKey)
+		}
+		for k, v := range payload.Headers {
+			if k != "" && v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		if reqOffset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", reqOffset))
+		}
+		return req, nil
+	}
+
+	req, err := buildReq(offset)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
-	req.Header.Set("Accept", "*/*")
-	for k, v := range payload.Headers {
-		if k != "" && v != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	}
-
 	resp, err := dm.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
 		resp.Body.Close()
-		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, payload.URL, nil)
+		req2, err := buildReq(0)
 		if err != nil {
 			return nil, err
 		}
-		req2.Header.Set("User-Agent", "HolyArrs-Stremnab/1.0")
-		req2.Header.Set("Accept", "*/*")
 		resp, err = dm.httpClient.Do(req2)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		resp.Body.Close()
-		return nil, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+		defer resp.Body.Close()
+		return nil, formatUpstreamHTTPError(resp)
 	}
-	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "text/html") {
+	if err := validateMediaContentType(resp.Header.Get("Content-Type")); err != nil {
 		resp.Body.Close()
-		return nil, errors.New("upstream returned HTML error page instead of media stream")
+		return nil, err
 	}
 	return resp, nil
 }

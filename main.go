@@ -332,6 +332,8 @@ func main() {
 			dm, err = NewDownloadManager(cfg.Folders, cfg.DataDir, nil)
 			if err != nil {
 				log.Printf("warning: failed to initialize downloader: %v", err)
+			} else if cfg.StremnabURL != "" {
+				dm.SetBridgeProxy(cfg.StremnabURL, cfg.StremnabAPIKey)
 			}
 		}
 	}
